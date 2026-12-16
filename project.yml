@@ -1,4 +1,4 @@
-﻿name: Parley
+name: Parley
 options:
   bundleIdPrefix: com.hkkaifu
   deploymentTarget:
@@ -29,6 +29,9 @@ targets:
         embed: true
     entitlements:
       path: Parley/Parley.entitlements
+      properties:
+        aps-environment: development
+        com.apple.security.application-groups: [group.com.hkkaifu.parley]
     info:
       path: Parley/Info.plist
       properties:
@@ -55,6 +58,8 @@ targets:
       - package: MatrixRustSDK
     entitlements:
       path: ParleyNSE/ParleyNSE.entitlements
+      properties:
+        com.apple.security.application-groups: [group.com.hkkaifu.parley]
     info:
       path: ParleyNSE/Info.plist
       properties:
