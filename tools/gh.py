@@ -87,6 +87,10 @@ if __name__ == "__main__":
         if v.startswith("@"):
             v = open(v[1:], encoding="utf-8").read()
         set_secret(sys.argv[2], v)
+    elif cmd == "dispatch":  # dispatch adhoc.yml [force]
+        api(f"/repos/{OWNER}/{REPO}/actions/workflows/{sys.argv[2]}/dispatches", "POST",
+            {"ref": "main", "inputs": {"force": "true"} if len(sys.argv) > 3 else {}})
+        print("dispatched")
     elif cmd == "runs":
         runs()
     elif cmd == "logs":
