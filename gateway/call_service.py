@@ -258,10 +258,16 @@ def q(x):
     return quote(x, safe="")
 
 
+_tokens = {}   # user_id -> latest Matrix access token seen on an authenticated call (memory only)
+
+
 def mx(method, path, user, js=None, timeout=8):
-    """Matrix client-API request as `user` through the appservice token."""
-    return _http.request(method, MATRIX + "/_matrix/client/v3" + path, params={"user_id": user},
-                         json=js, headers={"Authorization": "Bearer " + AS_TOKEN}, timeout=timeout)
+    """Matrix client-API request as `user`, with that user's own token (no appservice needed)."""
+    tok = _tokens.get(user)
+    if not tok:
+        raise RuntimeError("no token for " + user)
+    return _http.request(method, MATRIX + "/_matrix/client/v3" + path, json=js,
+                         headers={"Authorization": "Bearer " + tok}, timeout=timeout)
 
 
 def joined_members(room_id, as_user):
@@ -625,6 +631,7 @@ def guarded(fn):
         if not ident:
             return err(401, "unauthorized")
         request.ident = ident
+        _tokens[ident[0]] = request.headers.get("Authorization", "")[7:].strip()
         return fn(*a, **kw)
     wrapper.__name__ = fn.__name__
     return wrapper
