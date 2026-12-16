@@ -74,6 +74,10 @@ jobs:
           echo "== archive app entitlements"; codesign -d --entitlements :- "$APP" 2>&1 | head -40
           find "$RUNNER_TEMP/Parley.xcarchive" -name "*.xcent" | head
           for x in $(find "$RUNNER_TEMP/Parley.xcarchive" -name "*.xcent" | head -3); do echo "== $x"; cat "$x"; done
+          echo "== lint"; plutil -lint Parley/Parley.entitlements ParleyNSE/ParleyNSE.entitlements; plutil -p Parley/Parley.entitlements
+          echo "== packaging"; grep -i -A14 "ProcessProductPackaging " archive.log | cut -c1-300 | head -70
+          echo "== ents warnings"; grep -i -E "entitlement|aps-environment|capabilit" archive.log | cut -c1-300 | head -30
+          xcodebuild -project Parley.xcodeproj -scheme Parley -configuration Release -showBuildSettings 2>/dev/null | grep -E "CODE_SIGN_ENTITLEMENTS|CODE_SIGN_STYLE|CODE_SIGN_IDENTITY|PROVISIONING_PROFILE"
           echo "== embedded profile"; security cms -D -i "$APP/embedded.mobileprovision" | grep -A8 -i "<key>Entitlements" | head -20
       - name: Export Ad Hoc IPA
         run: |
