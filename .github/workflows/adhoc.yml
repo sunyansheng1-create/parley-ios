@@ -67,6 +67,14 @@ jobs:
             -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
             CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
             | tee archive.log | xcpretty || (grep -E "error:" archive.log | head -50; exit 1)
+      - name: Debug entitlements
+        run: |
+          grep -n "CODE_SIGN_ENTITLEMENTS" Parley.xcodeproj/project.pbxproj | head
+          APP="$RUNNER_TEMP/Parley.xcarchive/Products/Applications/Parley.app"
+          echo "== archive app entitlements"; codesign -d --entitlements :- "$APP" 2>&1 | head -40
+          find "$RUNNER_TEMP/Parley.xcarchive" -name "*.xcent" | head
+          for x in $(find "$RUNNER_TEMP/Parley.xcarchive" -name "*.xcent" | head -3); do echo "== $x"; cat "$x"; done
+          echo "== embedded profile"; security cms -D -i "$APP/embedded.mobileprovision" | grep -A8 -i "<key>Entitlements" | head -20
       - name: Export Ad Hoc IPA
         run: |
           cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
