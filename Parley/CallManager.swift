@@ -194,7 +194,7 @@ final class CallManager: ObservableObject {
 
     // MARK: - Starting / answering / ending (UI entry points)
 
-    func startCall(to userId: String, name: String) async {
+    func startCall(to userId: String, name: String, roomId: String? = nil) async {
         start()
         guard phase == .idle else { return }
         guard await requestMic() else {
@@ -202,9 +202,15 @@ final class CallManager: ObservableObject {
             return
         }
         do {
-            let r = try await CallAPI.send("/invite", body: ["callee": userId], timeout: 10)
+            let r = try await CallAPI.send("/invite", body: ["callee": userId, "room_id": roomId ?? ""], timeout: 12)
             if r.status == 409 {
                 alertMessage = "对方正在通话中，请稍后再拨"
+                return
+            }
+            if r.status == 422 {
+                alertMessage = (r.json["error"] as? String) == "encrypted"
+                    ? "这个会话开启了端到端加密，无法与对方的 Element 通话。请新建一个会话再试。"
+                    : "找不到与对方的单聊会话，请先发一条消息再拨打。"
                 return
             }
             guard r.status == 200, let id = r.json["call_id"] as? String,

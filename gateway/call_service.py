@@ -35,6 +35,14 @@ WEAK_AGE = float(os.environ.get("WEAK_AGE", "6"))
 KEEP_ENDED = float(os.environ.get("KEEP_ENDED", "120"))
 INVITES_PER_MIN = int(os.environ.get("INVITES_PER_MIN", "20"))
 
+SERVER_NAME = os.environ.get("SERVER_NAME", "matrix.koifortune.top")
+JWT_URL = os.environ.get("JWT_URL", "http://127.0.0.1:8081")          # lk-jwt-service (Element Call)
+LK_API = os.environ.get("LK_API", "http://127.0.0.1:7880")            # LiveKit server API
+FOCUS_URL = os.environ.get("FOCUS_URL", "https://chat.koifortune.top/livekit/jwt")
+AS_TOKEN = os.environ.get("AS_TOKEN", "")      # appservice -> homeserver
+HS_TOKEN = os.environ.get("HS_TOKEN", "")      # homeserver -> appservice
+GONE_GRACE = float(os.environ.get("GONE_GRACE", "8"))   # Element side left LiveKit this long => hung up
+
 logging.getLogger("httpx").setLevel(logging.WARNING)  # request URLs contain device tokens
 log = logging.getLogger("parley-call")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -233,6 +241,280 @@ def send_voip(user_id, payload):
     return len(targets)
 
 
+# ---------------------------------------------------------------- Element Call (MatrixRTC) bridge
+# Parley <-> Element interop. Element X / Element Web place calls with Element Call:
+# a call.member state event + an rtc.notification "ring" event in the room, media on
+# LiveKit with a token from lk-jwt-service. We speak exactly that on behalf of Parley
+# users (appservice masquerading), so unmodified Element clients can ring and answer.
+MEMBER_TYPE = "org.matrix.msc3401.call.member"
+RING_TYPES = {"org.matrix.msc4075.rtc.notification", "m.rtc.notification",
+              "org.matrix.msc4075.call.notify", "m.call.notify"}
+DECLINE_TYPES = {"org.matrix.msc4310.rtc.decline", "m.rtc.decline"}
+SEND_RING_TYPE = "org.matrix.msc4075.rtc.notification"
+SEND_DECLINE_TYPE = "org.matrix.msc4310.rtc.decline"
+
+
+def q(x):
+    return quote(x, safe="")
+
+
+def mx(method, path, user, js=None, timeout=8):
+    """Matrix client-API request as `user` through the appservice token."""
+    return _http.request(method, MATRIX + "/_matrix/client/v3" + path, params={"user_id": user},
+                         json=js, headers={"Authorization": "Bearer " + AS_TOKEN}, timeout=timeout)
+
+
+def joined_members(room_id, as_user):
+    r = mx("GET", "/rooms/%s/joined_members" % q(room_id), as_user)
+    if r.status_code != 200:
+        return None
+    return list((r.json().get("joined") or {}).keys())
+
+
+def room_encrypted(room_id, as_user):
+    r = mx("GET", "/rooms/%s/state/m.room.encryption/" % q(room_id), as_user)
+    return r.status_code == 200
+
+
+def find_dm(user, peer):
+    """Unencrypted two-person room shared by user and peer (or the encrypted one if only that)."""
+    r = mx("GET", "/user/%s/account_data/m.direct" % q(user), user)
+    rooms = (r.json().get(peer) or []) if r.status_code == 200 else []
+    enc = None
+    for rid in rooms:
+        m = joined_members(rid, user)
+        if m is None or peer not in m or len(m) != 2:
+            continue
+        if room_encrypted(rid, user):
+            enc = enc or rid
+            continue
+        return rid, False
+    return (enc, True) if enc else (None, False)
+
+
+def lk_join_token(user, room_id, device):
+    """LiveKit token for the Element Call room of `room_id`, minted by lk-jwt-service."""
+    r = mx("POST", "/user/%s/openid/request_token" % q(user), user, {})
+    r.raise_for_status()
+    r = _http.post(JWT_URL + "/sfu/get", json={"room": room_id, "openid_token": r.json(),
+                                               "device_id": device}, timeout=10)
+    r.raise_for_status()
+    t = r.json()["jwt"]
+    alias = jwt.decode(t, options={"verify_signature": False})["video"]["room"]
+    return t, alias
+
+
+def lk_participants(alias):
+    now = int(time.time())
+    tok = jwt.encode({"iss": LK_KEY, "nbf": now - 10, "exp": now + 60,
+                      "video": {"roomAdmin": True, "room": alias}}, LK_SECRET, algorithm="HS256")
+    tok = tok.decode() if isinstance(tok, bytes) else tok
+    r = _http.post(LK_API + "/twirp/livekit.RoomService/ListParticipants", json={"room": alias},
+                   headers={"Authorization": "Bearer " + tok}, timeout=3)
+    if r.status_code == 404:
+        return []
+    if r.status_code != 200:
+        return None
+    return [p.get("identity", "") for p in r.json().get("participants", [])]
+
+
+def member_join(user, device, room_id):
+    content = {"application": "m.call", "call_id": "", "device_id": device, "expires": 14400000,
+               "foci_preferred": [{"livekit_alias": room_id, "livekit_service_url": FOCUS_URL,
+                                   "type": "livekit"}],
+               "focus_active": {"focus_selection": "multi_sfu", "type": "livekit"},
+               "m.call.intent": "audio", "membershipID": "%s:%s" % (user, device), "scope": "m.room"}
+    key = "_%s_%s_m.call" % (user, device)
+    r = mx("PUT", "/rooms/%s/state/%s/%s" % (q(room_id), q(MEMBER_TYPE), q(key)), user, content)
+    if r.status_code != 200:
+        log.warning("member_join %s failed: %s %s", user, r.status_code, r.text[:120])
+        return None
+    return r.json().get("event_id")
+
+
+def member_leave(user, device, room_id):
+    key = "_%s_%s_m.call" % (user, device)
+    r = mx("PUT", "/rooms/%s/state/%s/%s" % (q(room_id), q(MEMBER_TYPE), q(key)), user, {})
+    if r.status_code != 200:
+        log.warning("member_leave %s failed: %s", user, r.status_code)
+
+
+def send_event(room_id, user, etype, content):
+    r = mx("PUT", "/rooms/%s/send/%s/%s" % (q(room_id), q(etype), uuid.uuid4().hex), user, content)
+    if r.status_code != 200:
+        log.warning("send %s failed: %s %s", etype, r.status_code, r.text[:120])
+        return None
+    return r.json().get("event_id")
+
+
+def send_ring(room_id, sender, callee, member_eid):
+    content = {"m.mentions": {"user_ids": [callee], "room": False}, "notification_type": "ring",
+               "sender_ts": int(time.time() * 1000), "lifetime": int(RING_TIMEOUT * 1000),
+               "m.call.intent": "audio"}
+    if member_eid:
+        content["m.relates_to"] = {"rel_type": "m.reference", "event_id": member_eid}
+    return send_event(room_id, sender, SEND_RING_TYPE, content)
+
+
+def _bridge_cleanup(room_id, joined):
+    for user, dev in joined:
+        try:
+            member_leave(user, dev, room_id)
+        except Exception as e:
+            log.warning("bridge cleanup failed: %s", e)
+
+
+def _bridge_join_async(c, user, dev):
+    """Publish the Parley user's call membership so Element shows them as a participant."""
+    def run():
+        try:
+            if member_join(user, dev, c["room_id"]):
+                with _lock:
+                    if (user, dev) not in c["joined"]:
+                        c["joined"].append((user, dev))
+                    ended = c["state"] == "ended"
+                if ended:  # call ended while we were joining
+                    _bridge_cleanup(c["room_id"], [(user, dev)])
+                    with _lock:
+                        c["joined"] = [j for j in c["joined"] if j != (user, dev)]
+        except Exception as e:
+            log.warning("bridge join failed: %s", e)
+    threading.Thread(target=run, daemon=True).start()
+
+
+def bridge_watcher():
+    """Element has no ping API: derive its presence from who is in the LiveKit room."""
+    while True:
+        time.sleep(1.5)
+        try:
+            with _lock:
+                snap = [(c["id"], c["alias"], c["element_user"]) for c in calls.values()
+                        if c.get("bridge") and c["state"] != "ended" and c.get("alias")]
+            for cid, alias, eu in snap:
+                parts = lk_participants(alias)
+                if parts is None:
+                    continue
+                present = any(p.startswith(eu + ":") for p in parts)
+                with _lock:
+                    c = calls.get(cid)
+                    if not c or c["state"] == "ended":
+                        continue
+                    now = time.time()
+                    side = c[c["element_side"]]
+                    if present:
+                        side["last_seen"] = now
+                        side["seen"] = True
+                        side["absent_since"] = None
+                        if c["state"] == "ringing" and c["element_side"] == "callee":
+                            c["state"] = "active"        # Element answered our call
+                            c["connected_at"] = now
+                            log.info("call %s answered on Element side", cid[:8])
+                    else:
+                        if side.get("seen"):
+                            side["absent_since"] = side.get("absent_since") or now
+                            if now - side["absent_since"] > GONE_GRACE:
+                                _end(c, "hangup" if c["state"] == "active" else "cancelled", True)
+                        elif c["element_side"] == "caller" and now - c["created"] > 30:
+                            _end(c, "cancelled", True)
+        except Exception as e:
+            log.warning("bridge watcher error: %s", e)
+
+
+threading.Thread(target=bridge_watcher, daemon=True).start()
+
+
+# ---- appservice transactions (events from the homeserver)
+_seen_txn = collections.deque(maxlen=300)
+
+
+def _find_bridge_calls(room_id, user=None, ring_event=None):
+    out = []
+    for c in calls.values():
+        if c.get("bridge") and c["state"] != "ended" and c["room_id"] == room_id:
+            if user is not None and c["element_user"] != user:
+                continue
+            if ring_event is not None and c.get("ring_event") != ring_event:
+                continue
+            out.append(c)
+    return out
+
+
+def _handle_ring(ev):
+    room, sender, content = ev["room_id"], ev["sender"], ev.get("content") or {}
+    if not sender.endswith(":" + SERVER_NAME):
+        return
+    if time.time() - ev.get("origin_server_ts", 0) / 1000.0 > 40:
+        return  # stale (e.g. replayed after downtime)
+    members = joined_members(room, sender)
+    if not members or len(members) != 2 or sender not in members:
+        log.info("ring in %s ignored: not a 1:1 room", room[:12])
+        return
+    callee = [m for m in members if m != sender][0]
+    with _lock:
+        has_dev = bool(devices.get(callee))
+        dup = any(c.get("ring_event") == ev["event_id"] for c in calls.values())
+        busy = _in_call(callee) or _in_call(sender)
+    if dup or not has_dev:
+        return  # callee is not a Parley user: Element handles the ring itself
+    if busy:
+        log.info("ring %s -> %s ignored: busy", sender, callee)
+        return
+    try:
+        _, alias = lk_join_token(callee, room, "PARLEYPRE")
+    except Exception as e:
+        log.warning("ring: lk token failed: %s", e)
+        return
+    name = display_name(sender)
+    with _lock:
+        if _in_call(callee):
+            return
+        cid = uuid.uuid4().hex
+        c = {"id": cid, "caller_id": sender, "callee_id": callee, "caller_name": name,
+             "state": "ringing", "reason": None, "created": time.time(), "connected_at": None,
+             "ended": None, "caller": _side(sender, name), "callee": _side(callee),
+             "bridge": "element", "element_side": "caller", "element_user": sender,
+             "room_id": room, "alias": alias, "ring_event": ev["event_id"], "joined": []}
+        c["caller"]["last_seen"] = time.time()
+        calls[cid] = c
+        n = send_voip(callee, {"type": "incoming", "call_id": cid, "caller_id": sender,
+                               "caller_name": name})
+    log.info("element ring %s: %s -> %s push_targets=%d", cid[:8], sender, callee, n)
+
+
+def _on_event(ev):
+    t = ev.get("type", "")
+    sender = ev.get("sender", "")
+    room = ev.get("room_id", "")
+    content = ev.get("content") or {}
+    if "call" in t or "rtc" in t:
+        # call signalling only (never message bodies): useful to learn client behaviour
+        log.info("AS event %s from %s state_key=%s content=%s", t, sender, ev.get("state_key"),
+                 json.dumps(content)[:400])
+    if t in RING_TYPES:
+        if (content.get("notification_type") or content.get("notify_type")) == "ring":
+            threading.Thread(target=_safe, args=(_handle_ring, ev), daemon=True).start()
+    elif t in DECLINE_TYPES:
+        target = (content.get("m.relates_to") or {}).get("event_id")
+        with _lock:
+            for c in _find_bridge_calls(room, ring_event=target):
+                if c["state"] == "ringing" and c["element_side"] == "callee":
+                    _end(c, "declined")
+    elif t == MEMBER_TYPE and not content and sender:
+        with _lock:   # Element user left the call
+            for c in _find_bridge_calls(room, user=sender):
+                if c["element_side"] == "caller" and c["state"] == "ringing":
+                    _end(c, "cancelled", True)
+                elif c["state"] == "active":
+                    _end(c, "hangup")
+
+
+def _safe(fn, *a):
+    try:
+        fn(*a)
+    except Exception as e:
+        log.warning("%s failed: %s", fn.__name__, e)
+
+
 # ---------------------------------------------------------------- call logic
 def _side(uid, name=None):
     return {"user": uid, "name": name, "last_seen": None, "app_state": "active", "net": "good"}
@@ -248,6 +530,14 @@ def _end(c, reason, push_cancel=False):
     log.info("call %s ended: %s", c["id"][:8], reason)
     if push_cancel:
         send_voip(c["callee_id"], {"type": "cancel", "call_id": c["id"]})
+    if c.get("bridge") and c.get("joined"):
+        joined, c["joined"] = list(c["joined"]), []
+        threading.Thread(target=_bridge_cleanup, args=(c["room_id"], joined), daemon=True).start()
+    if c.get("bridge") and c.get("element_side") == "caller" and reason == "declined":
+        threading.Thread(target=_safe, args=(
+            send_event, c["room_id"], c["callee_id"], SEND_DECLINE_TYPE,
+            {"m.relates_to": {"rel_type": "m.reference", "event_id": c.get("ring_event")}}),
+            daemon=True).start()
 
 
 def _in_call(uid):
@@ -393,6 +683,10 @@ def invite():
             return err(409, "busy")
     name = display_name(uid)
     with _lock:
+        native = bool(devices.get(callee))
+    if not native:
+        return _invite_element(uid, dev, callee, name, str(body().get("room_id", "")).strip())
+    with _lock:
         if _in_call(uid) or _in_call(callee):  # re-check after the slow network call
             return err(409, "busy")
         cid = uuid.uuid4().hex
@@ -409,6 +703,45 @@ def invite():
                     "push": "sent" if n else "none"})
 
 
+def _invite_element(uid, dev, callee, name, room_id):
+    """Callee has no Parley VoIP device: ring them through Element Call (MatrixRTC)."""
+    try:
+        if room_id:
+            m = joined_members(room_id, uid)
+            if m is None or callee not in m or len(m) != 2:
+                room_id = ""
+        if room_id:
+            enc = room_encrypted(room_id, uid)
+        else:
+            room_id, enc = find_dm(uid, callee)
+        if not room_id:
+            return err(422, "no_room")
+        if enc:
+            return err(422, "encrypted")
+        token, alias = lk_join_token(uid, room_id, dev or "PARLEY")
+        member_eid = member_join(uid, dev or "PARLEY", room_id)
+        ring_eid = send_ring(room_id, uid, callee, member_eid)
+    except Exception as e:
+        log.warning("element invite failed: %s", e)
+        return err(502, "bridge_failed")
+    with _lock:
+        if _in_call(uid) or _in_call(callee):
+            threading.Thread(target=_bridge_cleanup, args=(room_id, [(uid, dev or "PARLEY")]),
+                             daemon=True).start()
+            return err(409, "busy")
+        cid = uuid.uuid4().hex
+        c = {"id": cid, "caller_id": uid, "callee_id": callee, "caller_name": name,
+             "state": "ringing", "reason": None, "created": time.time(), "connected_at": None,
+             "ended": None, "caller": _side(uid, name), "callee": _side(callee),
+             "bridge": "element", "element_side": "callee", "element_user": callee,
+             "room_id": room_id, "alias": alias, "ring_event": ring_eid,
+             "joined": [(uid, dev or "PARLEY")]}
+        c["caller"]["device"] = dev
+        calls[cid] = c
+    log.info("element invite %s: %s -> %s room=%s", cid[:8], uid, callee, room_id[:12])
+    return jsonify({"call_id": cid, "livekit_url": LIVEKIT_URL, "token": token, "push": "element"})
+
+
 def _get_call(cid):
     c = calls.get(cid)
     if not c:
@@ -423,6 +756,7 @@ def _get_call(cid):
 @guarded
 def accept(cid):
     uid = request.ident[0]
+    bridge_tok = None
     with _lock:
         got, e = _get_call(cid)
         if e:
@@ -432,6 +766,17 @@ def accept(cid):
             return err(403, "forbidden")
         if c["state"] == "ended":
             return err(409, "ended", reason=c["reason"])
+        is_bridge = c.get("bridge") == "element"
+        room_id = c.get("room_id")
+    if is_bridge:  # token must come from lk-jwt-service so Element joins the same room
+        try:
+            bridge_tok, _ = lk_join_token(uid, room_id, request.ident[1] or "PARLEY")
+        except Exception as ex:
+            log.warning("bridge accept token failed: %s", ex)
+            return err(502, "bridge_failed")
+    with _lock:
+        if c["state"] == "ended":
+            return err(409, "ended", reason=c["reason"])
         if c["state"] == "ringing":
             now = time.time()
             c["state"] = "active"
@@ -439,6 +784,9 @@ def accept(cid):
             c["callee"]["last_seen"] = now
             c["callee"]["device"] = request.ident[1]
             log.info("call %s accepted", cid[:8])
+    if is_bridge:
+        _bridge_join_async(c, uid, request.ident[1] or "PARLEY")
+        return jsonify({"livekit_url": LIVEKIT_URL, "token": bridge_tok})
     name = display_name(uid)
     return jsonify({"livekit_url": LIVEKIT_URL, "token": livekit_token(uid, name, cid)})
 
@@ -513,6 +861,43 @@ def pending():
                 "age": int(now - c["created"])}
                for c in calls.values() if c["state"] == "ringing" and c["callee_id"] == uid]
     return jsonify({"calls": out})
+
+
+# ---- appservice API (called by the homeserver; see tuwunel.toml [global.appservice.parleybridge])
+def _as_authorized():
+    h = request.headers.get("Authorization", "")
+    tok = h[7:].strip() if h.lower().startswith("bearer ") else request.args.get("access_token", "")
+    return bool(HS_TOKEN) and tok == HS_TOKEN
+
+
+@app.route("/as/transactions/<txn>", methods=["PUT"])
+@app.route("/as/_matrix/app/v1/transactions/<txn>", methods=["PUT"])
+def as_transaction(txn):
+    if not _as_authorized():
+        return err(403, "M_FORBIDDEN")
+    if txn in _seen_txn:
+        return jsonify({})
+    _seen_txn.append(txn)
+    for ev in (body().get("events") or []):
+        try:
+            _on_event(ev)
+        except Exception as e:
+            log.warning("AS event error: %s", e)
+    return jsonify({})
+
+
+@app.route("/as/users/<path:_u>", methods=["GET"])
+@app.route("/as/rooms/<path:_r>", methods=["GET"])
+@app.route("/as/_matrix/app/v1/users/<path:_u>", methods=["GET"])
+@app.route("/as/_matrix/app/v1/rooms/<path:_r>", methods=["GET"])
+def as_query(**_):
+    return err(404, "M_NOT_FOUND") if _as_authorized() else err(403, "M_FORBIDDEN")
+
+
+@app.route("/as/ping", methods=["POST"])
+@app.route("/as/_matrix/app/v1/ping", methods=["POST"])
+def as_ping():
+    return jsonify({}) if _as_authorized() else err(403, "M_FORBIDDEN")
 
 
 if __name__ == "__main__":

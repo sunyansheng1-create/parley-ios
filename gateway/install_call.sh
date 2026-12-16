@@ -32,6 +32,7 @@ Environment=APNS_TEAM_ID=$TID
 Environment=APNS_KEY_PATH=/etc/parley-gateway/AuthKey.p8
 Environment=VOIP_TOPIC=com.hkkaifu.parley.voip
 Environment=LIVEKIT_YAML=/opt/livekit/livekit.yaml
+EnvironmentFile=-/etc/parley-gateway/bridge.env
 ExecStart=/usr/local/bin/gunicorn --bind 127.0.0.1:5102 --workers 1 --threads 8 --timeout 30 call_service:app
 Restart=always
 

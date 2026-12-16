@@ -67,7 +67,7 @@ struct ChatContent: View {
             ToolbarItem(placement: .topBarTrailing) {
                 if tl.isDirect, let peer = tl.peerUserId {
                     Button {
-                        Task { await call.startCall(to: peer, name: tl.peerName) }
+                        Task { await call.startCall(to: peer, name: tl.peerName, roomId: tl.roomId) }
                     } label: { Image(systemName: "phone") }
                 }
             }
