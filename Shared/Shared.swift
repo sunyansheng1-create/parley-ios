@@ -4,7 +4,7 @@ import MatrixRustSDK
 enum Config {
     static let homeserver = "https://matrix.koifortune.top"
     static let appGroup = "group.com.hkkaifu.parley"
-    static let pushGatewayURL = "https://chat.koifortune.top/_matrix/push/v1/notify"
+    static let pushGatewayURL = "https://im.koifortune.top/_matrix/push/v1/notify"
     static let pushAppID = "com.hkkaifu.parley.ios"
     static let appName = "Parley"
 
