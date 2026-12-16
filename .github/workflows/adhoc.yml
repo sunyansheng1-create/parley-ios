@@ -48,7 +48,7 @@ jobs:
           echo "ASC_KEY_PATH=$RUNNER_TEMP/asc/AuthKey.p8" >> "$GITHUB_ENV"
       - name: Register new devices
         run: |
-          python3 -m pip install --quiet pyjwt cryptography
+          python3 -m pip install --quiet --break-system-packages pyjwt cryptography
           python3 tools/adhoc_ci.py register
       - name: Install XcodeGen
         run: brew install xcodegen
