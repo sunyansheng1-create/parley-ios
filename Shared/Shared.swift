@@ -28,6 +28,10 @@ enum Config {
         return s
     }
 
+    /// Settings that the notification extension also needs (message preview, sound).
+    static var sharedDefaults: UserDefaults { UserDefaults(suiteName: appGroup) ?? .standard }
+    static let callBase = "https://im.koifortune.top/call/v1"
+
     static var containerURL: URL {
         if let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup) {
             return url

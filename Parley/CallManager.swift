@@ -1,0 +1,672 @@
+import Foundation
+import AVFoundation
+import AudioToolbox
+import CallKit
+import PushKit
+import Network
+import UIKit
+import LiveKit
+
+enum CallPhase: Equatable { case idle, outgoing, incoming, active, ended }
+
+/// Receives LiveKit callbacks (on arbitrary threads) and forwards them as plain closures.
+private final class RoomObserver: RoomDelegate, @unchecked Sendable {
+    var onReconnecting: (() -> Void)?
+    var onReconnected: (() -> Void)?
+    var onDisconnect: (() -> Void)?
+    var onQuality: ((Bool) -> Void)?
+
+    func roomIsReconnecting(_ room: Room) { onReconnecting?() }
+    func roomDidReconnect(_ room: Room) { onReconnected?() }
+    func room(_ room: Room, didDisconnectWithError error: LiveKitError?) { onDisconnect?() }
+    func room(_ room: Room, participant: Participant, didUpdateConnectionQuality quality: ConnectionQuality) {
+        guard participant is LocalParticipant else { return }
+        onQuality?(quality == .poor || quality == .lost)
+    }
+}
+
+/// CallKit + PushKit callbacks. Everything is delivered on the main queue.
+final class CallKitDelegate: NSObject, CXProviderDelegate, PKPushRegistryDelegate {
+    // MARK: PushKit
+    func pushRegistry(_ registry: PKPushRegistry, didUpdate pushCredentials: PKPushCredentials, for type: PKPushType) {
+        let hex = pushCredentials.token.map { String(format: "%02x", $0) }.joined()
+        MainActor.assumeIsolated { CallManager.shared.setVoipToken(hex) }
+    }
+
+    func pushRegistry(_ registry: PKPushRegistry, didReceiveIncomingPushWith payload: PKPushPayload,
+                      for type: PKPushType, completion: @escaping () -> Void) {
+        let dict = payload.dictionaryPayload
+        MainActor.assumeIsolated { CallManager.shared.handleVoIP(payload: dict, completion: completion) }
+    }
+
+    // MARK: CallKit
+    func providerDidReset(_ provider: CXProvider) {
+        MainActor.assumeIsolated { CallManager.shared.providerReset() }
+    }
+
+    func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
+        MainActor.assumeIsolated { CallManager.shared.performStart(action) }
+    }
+
+    func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
+        MainActor.assumeIsolated { CallManager.shared.performAnswer(action) }
+    }
+
+    func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
+        MainActor.assumeIsolated { CallManager.shared.performEnd(action) }
+    }
+
+    func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction) {
+        MainActor.assumeIsolated { CallManager.shared.performMute(action) }
+    }
+
+    func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
+        MainActor.assumeIsolated { CallManager.shared.audioDidActivate() }
+    }
+
+    func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
+        MainActor.assumeIsolated { CallManager.shared.audioDidDeactivate() }
+    }
+}
+
+@MainActor
+final class CallManager: ObservableObject {
+    static let shared = CallManager()
+
+    // UI state
+    @Published var phase: CallPhase = .idle
+    @Published var peerName = ""
+    @Published var peerStatus = "online"      // online | away | weak | gone
+    @Published var mediaConnected = false
+    @Published var reconnecting = false
+    @Published var localPoor = false
+    @Published var muted = false
+    @Published var speaker = false
+    @Published var duration = 0
+    @Published var endMessage: String?
+    @Published var alertMessage: String?
+
+    private let kit = CallKitDelegate()
+    private var provider: CXProvider?
+    private let controller = CXCallController()
+    private var registry: PKPushRegistry?
+    private var voipToken: String?
+    private var started = false
+
+    private var callId = ""
+    private var callUUID = UUID()
+    private var peerId = ""
+    private var isOutgoing = false
+    private var endAsDecline = false
+    @Published var answering = false
+    private var join: (url: String, token: String)?
+    private var room: Room?
+    private var joining = false
+    private let observer = RoomObserver()
+    private var audioActive = false
+    private var activeSince: Date?
+    private var lastPingOK = Date()
+    private var networkOK = true
+    private var pingTask: Task<Void, Never>?
+    private var tickTask: Task<Void, Never>?
+    private var ringback: AVAudioPlayer?
+    private var vibrateTimer: Timer?
+    private let monitor = NWPathMonitor()
+
+    private init() {}
+
+    // MARK: - Lifecycle
+
+    /// Call once at launch (PushKit must be registered early so a VoIP push can wake us).
+    func start() {
+        guard !started else { return }
+        started = true
+        let p = CXProvider(configuration: makeConfig())
+        p.setDelegate(kit, queue: .main)
+        provider = p
+        let reg = PKPushRegistry(queue: .main)
+        reg.delegate = kit
+        reg.desiredPushTypes = [.voIP]
+        registry = reg
+
+        observer.onReconnecting = { [weak self] in Task { @MainActor in self?.reconnecting = true } }
+        observer.onReconnected = { [weak self] in Task { @MainActor in self?.reconnecting = false } }
+        observer.onDisconnect = { [weak self] in Task { @MainActor in self?.roomDropped() } }
+        observer.onQuality = { [weak self] poor in Task { @MainActor in self?.localPoor = poor } }
+
+        monitor.pathUpdateHandler = { [weak self] path in
+            Task { @MainActor in self?.networkOK = path.status == .satisfied }
+        }
+        monitor.start(queue: DispatchQueue(label: "parley.net"))
+    }
+
+    func onLogin() {
+        start()
+        if AVAudioApplication.shared.recordPermission == .undetermined {
+            AVAudioApplication.requestRecordPermission { _ in }
+        }
+        registerVoip()
+        Task { await checkPending() }
+    }
+
+    func onLogout() {
+        if phase != .idle { hangUp() }
+        Task { _ = try? await CallAPI.send("/device", method: "DELETE", timeout: 5) }
+    }
+
+    func appBecameActive() {
+        registerVoip()
+        Task { await checkPending() }
+    }
+
+    func setVoipToken(_ hex: String) {
+        voipToken = hex
+        registerVoip()
+    }
+
+    private func registerVoip() {
+        guard let t = voipToken, SessionStore.load() != nil else { return }
+        Task { _ = try? await CallAPI.send("/device", body: ["voip_token": t], timeout: 10) }
+    }
+
+    /// Fallback if the VoIP push was late or lost: ring for a call that is still waiting for us.
+    private func checkPending() async {
+        guard phase == .idle, SessionStore.load() != nil,
+              let r = try? await CallAPI.send("/pending", method: "GET", timeout: 6), r.status == 200,
+              let calls = r.json["calls"] as? [[String: Any]],
+              let c = calls.first, let id = c["call_id"] as? String, phase == .idle else { return }
+        handleVoIP(payload: ["type": "incoming", "call_id": id,
+                             "caller_id": c["caller_id"] as? String ?? "",
+                             "caller_name": c["caller_name"] as? String ?? ""],
+                   completion: {})
+    }
+
+    private func makeConfig() -> CXProviderConfiguration {
+        let c = CXProviderConfiguration()
+        c.supportsVideo = false
+        c.maximumCallGroups = 1
+        c.maximumCallsPerCallGroup = 1
+        c.supportedHandleTypes = [.generic]
+        c.includesCallsInRecents = true
+        c.ringtoneSound = AppSettings.shared.ringtone.fileName
+        return c
+    }
+
+    // MARK: - Starting / answering / ending (UI entry points)
+
+    func startCall(to userId: String, name: String) async {
+        start()
+        guard phase == .idle else { return }
+        guard await requestMic() else {
+            alertMessage = "需要麦克风权限才能通话。请到 设置 → Parley → 麦克风 中允许。"
+            return
+        }
+        do {
+            let r = try await CallAPI.send("/invite", body: ["callee": userId], timeout: 10)
+            if r.status == 409 {
+                alertMessage = "对方正在通话中，请稍后再拨"
+                return
+            }
+            guard r.status == 200, let id = r.json["call_id"] as? String,
+                  let url = r.json["livekit_url"] as? String, let token = r.json["token"] as? String else {
+                alertMessage = "呼叫失败，请检查网络后重试"
+                return
+            }
+            begin(id: id, outgoing: true, peerId: userId, name: name)
+            join = (url, token)
+            let action = CXStartCallAction(call: callUUID, handle: CXHandle(type: .generic, value: userId))
+            action.isVideo = false
+            action.contactIdentifier = name
+            try await controller.request(CXTransaction(action: action))
+        } catch {
+            if phase == .idle { alertMessage = "呼叫失败，网络不通或服务器无响应" }
+            else { localEnd(message: "呼叫失败") }
+        }
+    }
+
+    func answer() {
+        guard phase == .incoming else { return }
+        controller.request(CXTransaction(action: CXAnswerCallAction(call: callUUID))) { [weak self] err in
+            if err != nil { Task { @MainActor in self?.performAnswerDirect() } }
+        }
+    }
+
+    func hangUp() {
+        guard phase != .idle, phase != .ended else { return }
+        endAsDecline = (phase == .incoming)
+        controller.request(CXTransaction(action: CXEndCallAction(call: callUUID))) { [weak self] err in
+            // CallKit does not know the call (e.g. never reported): just tear down ourselves.
+            if err != nil { Task { @MainActor in self?.localEnd(message: nil) } }
+        }
+        // Hanging up must feel instant even with a bad network.
+        phase = .ended
+        endMessage = "通话已结束"
+    }
+
+    func toggleMute() {
+        setMuted(!muted)
+        controller.request(CXTransaction(action: CXSetMutedCallAction(call: callUUID, muted: muted))) { _ in }
+    }
+
+    func toggleSpeaker() {
+        speaker.toggle()
+        try? AVAudioSession.sharedInstance().overrideOutputAudioPort(speaker ? .speaker : .none)
+    }
+
+    // MARK: - VoIP push
+
+    func handleVoIP(payload: [AnyHashable: Any], completion: @escaping () -> Void) {
+        start()
+        let type = payload["type"] as? String ?? "incoming"
+        let id = payload["call_id"] as? String ?? ""
+        let uuid = Self.uuid(from: id) ?? UUID()
+        let callerId = payload["caller_id"] as? String ?? ""
+        let name = (payload["caller_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? Config.shortName(callerId)
+
+        if type == "cancel" {
+            if callId == id, phase != .idle {
+                provider?.reportCall(with: uuid, endedAt: Date(), reason: .remoteEnded)
+                teardown(message: "对方已取消")
+                completion()
+            } else {
+                // iOS insists every VoIP push shows a call; show it and drop it right away.
+                flashCall(uuid: uuid, name: name, completion: completion)
+            }
+            return
+        }
+        if phase != .idle {
+            if callId == id { completion(); return }
+            // Already talking to someone else: the server reports "busy"; satisfy PushKit anyway.
+            flashCall(uuid: uuid, name: name, completion: completion)
+            Task { _ = try? await CallAPI.send("/\(id)/decline", timeout: 5) }
+            return
+        }
+        provider?.configuration = makeConfig()
+        let update = CXCallUpdate()
+        update.remoteHandle = CXHandle(type: .generic, value: callerId.isEmpty ? name : callerId)
+        update.localizedCallerName = name
+        update.hasVideo = false
+        update.supportsHolding = false
+        update.supportsGrouping = false
+        update.supportsUngrouping = false
+        update.supportsDTMF = false
+        provider?.reportNewIncomingCall(with: uuid, update: update) { [weak self] error in
+            Task { @MainActor in
+                guard let self else { completion(); return }
+                if error == nil {
+                    self.begin(id: id, outgoing: false, peerId: callerId, name: name)
+                    self.startVibration()
+                } else {
+                    // Do-not-disturb etc: tell the caller we are not taking it.
+                    _ = try? await CallAPI.send("/\(id)/decline", timeout: 5)
+                }
+                completion()
+            }
+        }
+    }
+
+    private func flashCall(uuid: UUID, name: String, completion: @escaping () -> Void) {
+        let update = CXCallUpdate()
+        update.remoteHandle = CXHandle(type: .generic, value: name)
+        update.localizedCallerName = name
+        provider?.reportNewIncomingCall(with: uuid, update: update) { [weak self] _ in
+            Task { @MainActor in
+                self?.provider?.reportCall(with: uuid, endedAt: Date(), reason: .unanswered)
+                completion()
+            }
+        }
+    }
+
+    // MARK: - CallKit actions
+
+    func performStart(_ action: CXStartCallAction) {
+        let update = CXCallUpdate()
+        update.remoteHandle = action.handle
+        update.localizedCallerName = peerName
+        update.hasVideo = false
+        provider?.reportCall(with: action.callUUID, updated: update)
+        provider?.reportOutgoingCall(with: action.callUUID, startedConnectingAt: nil)
+        action.fulfill()
+    }
+
+    func performAnswer(_ action: CXAnswerCallAction) {
+        guard action.callUUID == callUUID, phase == .incoming else { action.fail(); return }
+        action.fulfill()
+        performAnswerDirect()
+    }
+
+    private func performAnswerDirect() {
+        guard phase == .incoming else { return }
+        stopVibration()
+        isOutgoing = false
+        answering = true
+        Task { await accept() }
+    }
+
+    func performEnd(_ action: CXEndCallAction) {
+        action.fulfill()
+        guard phase != .idle else { return }
+        if phase == .incoming { endAsDecline = true }
+        localEnd(message: nil)
+    }
+
+    func performMute(_ action: CXSetMutedCallAction) {
+        action.fulfill()
+        setMuted(action.isMuted)
+    }
+
+    func providerReset() {
+        teardown(message: nil)
+    }
+
+    func audioDidActivate() {
+        audioActive = true
+        let s = AVAudioSession.sharedInstance()
+        try? s.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP])
+        try? s.overrideOutputAudioPort(speaker ? .speaker : .none)
+        if phase == .outgoing { startRingback() }
+        tryJoin()
+    }
+
+    func audioDidDeactivate() {
+        audioActive = false
+        stopRingback()
+    }
+
+    // MARK: - Call flow
+
+    private func begin(id: String, outgoing: Bool, peerId: String, name: String) {
+        callId = id
+        callUUID = Self.uuid(from: id) ?? UUID()
+        isOutgoing = outgoing
+        endAsDecline = false
+        answering = false
+        self.peerId = peerId
+        peerName = name
+        phase = outgoing ? .outgoing : .incoming
+        peerStatus = "online"
+        mediaConnected = false
+        reconnecting = false
+        localPoor = false
+        muted = false
+        speaker = false
+        duration = 0
+        endMessage = nil
+        activeSince = nil
+        join = nil
+        lastPingOK = Date()
+        startPing()
+        startTick()
+    }
+
+    private func accept() async {
+        let id = callId
+        for _ in 0..<5 {
+            guard id == callId, phase == .incoming else { return }
+            if let r = try? await CallAPI.send("/\(id)/accept", timeout: 6) {
+                if r.status == 200, let url = r.json["livekit_url"] as? String, let token = r.json["token"] as? String {
+                    join = (url, token)
+                    phase = .active
+                    activeSince = Date()
+                    tryJoin()
+                    return
+                }
+                if r.status == 409 || r.status == 404 {
+                    let reason = r.json["reason"] as? String ?? "cancelled"
+                    remoteEnded(reason: reason)
+                    return
+                }
+            }
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+        }
+        provider?.reportCall(with: callUUID, endedAt: Date(), reason: .failed)
+        teardown(message: "网络太差，无法接通")
+    }
+
+    private func tryJoin() {
+        guard audioActive, let j = join, room == nil, !joining, phase == .active || phase == .outgoing else { return }
+        joining = true
+        Task { await connect(url: j.url, token: j.token, attempt: 0) }
+    }
+
+    private func connect(url: String, token: String, attempt: Int) async {
+        AudioManager.shared.audioSession.isAutomaticConfigurationEnabled = false
+        let bitrate = AppSettings.shared.lowDataCalls ? 12_000 : 24_000
+        let options = RoomOptions(
+            defaultAudioPublishOptions: AudioPublishOptions(encoding: AudioEncoding(maxBitrate: bitrate), dtx: true, red: true),
+            singlePeerConnection: false)
+        let r = Room(delegate: observer, roomOptions: options)
+        room = r
+        do {
+            try await r.connect(url: url, token: token,
+                                connectOptions: ConnectOptions(autoSubscribe: true, reconnectAttempts: 30,
+                                                               reconnectAttemptDelay: 0.3, reconnectMaxDelay: 3))
+            _ = try await r.localParticipant.setMicrophone(enabled: !muted)
+            joining = false
+            mediaConnected = true
+            reconnecting = false
+            if activeSince == nil { activeSince = Date() }
+        } catch {
+            room = nil
+            joining = false
+            guard callId != "", phase == .active || phase == .outgoing else { return }
+            if attempt < 3 {
+                reconnecting = true
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard callId != "", phase == .active || phase == .outgoing else { return }
+                joining = true
+                await connect(url: url, token: token, attempt: attempt + 1)
+            } else {
+                alertMessage = "语音通道连接失败，请检查网络"
+                hangUp()
+            }
+        }
+    }
+
+    /// LiveKit gave up reconnecting on its own: join again with the same token.
+    private func roomDropped() {
+        guard phase == .active || phase == .outgoing, let j = join, !joining else { return }
+        room = nil
+        mediaConnected = false
+        reconnecting = true
+        joining = true
+        Task { await connect(url: j.url, token: j.token, attempt: 0) }
+    }
+
+    private func setMuted(_ m: Bool) {
+        muted = m
+        if let r = room { Task { _ = try? await r.localParticipant.setMicrophone(enabled: !m) } }
+    }
+
+    // MARK: - Heartbeat
+
+    private func startPing() {
+        pingTask?.cancel()
+        let id = callId
+        pingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.pingOnce(id)
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
+    }
+
+    private func pingOnce(_ id: String) async {
+        guard id == callId, phase == .outgoing || phase == .incoming || phase == .active else { return }
+        let poor = localPoor || !networkOK || reconnecting
+        let app = UIApplication.shared.applicationState == .background ? "background" : "active"
+        do {
+            let r = try await CallAPI.send("/\(id)/ping", body: ["app_state": app, "net": poor ? "poor" : "good"], timeout: 4)
+            guard id == callId else { return }
+            if r.status == 404 { remoteEnded(reason: "cancelled"); return }
+            guard r.status == 200 else { return }
+            lastPingOK = Date()
+            apply(r.json)
+        } catch {
+            guard id == callId else { return }
+            // No answer from the server for a long time: the call cannot be saved.
+            if Date().timeIntervalSince(lastPingOK) > 40 {
+                provider?.reportCall(with: callUUID, endedAt: Date(), reason: .failed)
+                teardown(message: "网络中断，通话已结束")
+            }
+        }
+    }
+
+    private func apply(_ j: [String: Any]) {
+        let state = j["state"] as? String ?? ""
+        if let p = j["peer"] as? String { peerStatus = p }
+        if state == "ended" {
+            remoteEnded(reason: j["reason"] as? String ?? "hangup")
+            return
+        }
+        if state == "active" {
+            if phase == .outgoing {
+                phase = .active
+                stopRingback()
+                tryJoin()
+            }
+            if let d = j["duration"] as? Double { activeSince = Date().addingTimeInterval(-d) }
+            else if let d = j["duration"] as? Int { activeSince = Date().addingTimeInterval(-Double(d)) }
+        }
+    }
+
+    private func remoteEnded(reason: String) {
+        let text: String
+        let cx: CXCallEndedReason
+        switch reason {
+        case "declined": text = "对方已拒绝"; cx = .remoteEnded
+        case "missed": text = isOutgoing ? "对方无人接听" : "未接来电"; cx = .unanswered
+        case "cancelled": text = isOutgoing ? "已取消" : "对方已取消"; cx = .remoteEnded
+        case "lost": text = "通话因网络中断而结束"; cx = .failed
+        case "busy": text = "对方正在通话中"; cx = .remoteEnded
+        default: text = "对方已挂断"; cx = .remoteEnded
+        }
+        if phase != .idle && phase != .ended {
+            provider?.reportCall(with: callUUID, endedAt: Date(), reason: cx)
+        }
+        teardown(message: text)
+    }
+
+    /// We ended it: tell the server (with retries, so a flaky network still ends the call for the peer).
+    private func localEnd(message: String?) {
+        guard !callId.isEmpty else { teardown(message: message); return }
+        let path = (endAsDecline || phase == .incoming) ? "/\(callId)/decline" : "/\(callId)/end"
+        Task.detached {
+            for _ in 0..<5 {
+                if let r = try? await CallAPI.send(path, timeout: 5), r.status < 500 { break }
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+        }
+        teardown(message: message ?? "通话已结束")
+    }
+
+    private func teardown(message: String?) {
+        pingTask?.cancel(); pingTask = nil
+        tickTask?.cancel(); tickTask = nil
+        stopRingback()
+        stopVibration()
+        let r = room
+        room = nil
+        joining = false
+        join = nil
+        if let r { Task { await r.disconnect() } }
+        callId = ""
+        mediaConnected = false
+        reconnecting = false
+        guard phase != .idle else { return }
+        phase = .ended
+        endMessage = message ?? endMessage ?? "通话已结束"
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self, self.phase == .ended, self.callId.isEmpty else { return }
+            self.phase = .idle
+            self.endMessage = nil
+        }
+    }
+
+    // MARK: - Timer, ringback, vibration
+
+    private func startTick() {
+        tickTask?.cancel()
+        tickTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self else { return }
+                if self.phase == .active, self.mediaConnected, let s = self.activeSince {
+                    self.duration = max(0, Int(Date().timeIntervalSince(s)))
+                }
+            }
+        }
+    }
+
+    private func startRingback() {
+        guard ringback == nil, let url = Bundle.main.url(forResource: "ringback", withExtension: "wav") else { return }
+        ringback = try? AVAudioPlayer(contentsOf: url)
+        ringback?.numberOfLoops = -1
+        ringback?.play()
+    }
+
+    private func stopRingback() {
+        ringback?.stop()
+        ringback = nil
+    }
+
+    private func startVibration() {
+        stopVibration()
+        guard AppSettings.shared.vibration == .continuous else { return }
+        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+        vibrateTimer = Timer.scheduledTimer(withTimeInterval: 1.4, repeats: true) { _ in
+            AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+        }
+    }
+
+    private func stopVibration() {
+        vibrateTimer?.invalidate()
+        vibrateTimer = nil
+    }
+
+    // MARK: - Helpers
+
+    private func requestMic() async -> Bool {
+        await withCheckedContinuation { cont in
+            AVAudioApplication.requestRecordPermission { cont.resume(returning: $0) }
+        }
+    }
+
+    /// 32 hex characters -> UUID
+    static func uuid(from hex: String) -> UUID? {
+        let h = hex.replacingOccurrences(of: "-", with: "")
+        guard h.count == 32 else { return nil }
+        let s = "\(h.prefix(8))-\(h.dropFirst(8).prefix(4))-\(h.dropFirst(12).prefix(4))-\(h.dropFirst(16).prefix(4))-\(h.dropFirst(20))"
+        return UUID(uuidString: s)
+    }
+
+    var timeString: String {
+        String(format: "%02d:%02d", duration / 60, duration % 60)
+    }
+
+    var statusText: String {
+        switch phase {
+        case .idle: return ""
+        case .incoming: return answering ? "正在接通…" : "邀请你语音通话"
+        case .outgoing:
+            return peerStatus == "weak" ? "对方网络不佳，仍在呼叫…" : "正在呼叫…"
+        case .active:
+            if !mediaConnected { return reconnecting ? "正在重新连接…" : "正在接通…" }
+            switch peerStatus {
+            case "away": return "\(timeString)\n对方暂时离开了 App，通话仍在继续"
+            case "weak": return "\(timeString)\n对方信号不佳，等待恢复…"
+            default: return timeString
+            }
+        case .ended: return endMessage ?? "通话已结束"
+        }
+    }
+
+    var warning: String? {
+        guard phase == .active || phase == .outgoing else { return nil }
+        if reconnecting { return "正在重新连接，请稍候…" }
+        if localPoor || !networkOK { return "你的网络不稳定，正在尽力保持通话" }
+        return nil
+    }
+}

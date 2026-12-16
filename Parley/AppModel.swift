@@ -13,10 +13,13 @@ struct RoomSummary: Identifiable, Equatable {
     var unread: Int
     var isDirect: Bool
     var isInvite: Bool
+    var isFavourite = false
+    var isMuted = false
 
     static func == (l: RoomSummary, r: RoomSummary) -> Bool {
         l.id == r.id && l.name == r.name && l.avatarUrl == r.avatarUrl && l.lastMessage == r.lastMessage
             && l.timestamp == r.timestamp && l.unread == r.unread && l.isInvite == r.isInvite
+            && l.isFavourite == r.isFavourite && l.isMuted == r.isMuted
     }
 }
 
@@ -43,6 +46,7 @@ final class AppModel: ObservableObject {
     @Published var syncState: String = ""
     @Published var userId: String = ""
     @Published var displayName: String = ""
+    @Published var avatarUrl: String?
     @Published var pushStatus: String = ""
 
     private(set) var client: Client?
@@ -158,6 +162,7 @@ final class AppModel: ObservableObject {
     }
 
     func logout() async {
+        CallManager.shared.onLogout()
         refreshTask?.cancel()
         await syncService?.stop()
         syncService = nil
@@ -178,7 +183,9 @@ final class AppModel: ObservableObject {
         client = c
         userId = (try? c.userId()) ?? ""
         displayName = (try? await c.displayName()) ?? userId
+        avatarUrl = (try? await c.avatarUrl()) ?? nil
         phase = .loggedIn
+        CallManager.shared.onLogin()
         await startSync()
         await refreshPushRegistration(requestIfNeeded: true)
     }
@@ -243,7 +250,10 @@ final class AppModel: ObservableObject {
                 if Task.isCancelled { return }
                 if let s = await AppModel.summary(of: room) { out.append(s) }
             }
-            out.sort { ($0.timestamp ?? .distantPast) > ($1.timestamp ?? .distantPast) }
+            out.sort {
+                if $0.isFavourite != $1.isFavourite { return $0.isFavourite }
+                return ($0.timestamp ?? .distantPast) > ($1.timestamp ?? .distantPast)
+            }
             if Task.isCancelled { return }
             await MainActor.run { self?.rooms = out }
             // One-to-one invites are accepted automatically, like adding a friend.
@@ -280,7 +290,9 @@ final class AppModel: ObservableObject {
                            timestamp: ts,
                            unread: Int(info.numUnreadMessages),
                            isDirect: info.isDirect,
-                           isInvite: invited)
+                           isInvite: invited,
+                           isFavourite: info.isFavourite,
+                           isMuted: info.cachedUserDefinedNotificationMode == .mute)
     }
 
     func room(id: String) -> Room? {
@@ -291,7 +303,11 @@ final class AppModel: ObservableObject {
 
     func openDirectChat(with userId: String) async throws -> String {
         guard let c = client else { throw AppError.notLoggedIn }
-        if let existing = try c.getDmRoom(userId: userId) { return existing.id() }
+        // Reuse an existing plain-text DM, but never an old end-to-end encrypted one (it shows
+        // "unable to decrypt" for anything this device did not receive keys for).
+        for existing in (try? c.getDmRooms(userId: userId)) ?? [] {
+            if !(await existing.isEncrypted()) { return existing.id() }
+        }
         let params = CreateRoomParameters(name: nil,
                                           topic: nil,
                                           isEncrypted: false,
@@ -316,6 +332,34 @@ final class AppModel: ObservableObject {
         let roomId = try await c.createRoom(request: params)
         _ = try? await c.awaitRoomRemoteEcho(roomId: roomId)
         return roomId
+    }
+
+    func setFavourite(roomId: String, favourite: Bool) async {
+        guard let r = room(id: roomId) else { return }
+        try? await r.setIsFavourite(isFavourite: favourite, tagOrder: nil)
+        scheduleRefresh()
+    }
+
+    func setMuted(roomId: String, muted: Bool) async {
+        guard let c = client else { return }
+        let ns = await c.getNotificationSettings()
+        try? await ns.setRoomNotificationMode(roomId: roomId, mode: muted ? .mute : .allMessages)
+        scheduleRefresh()
+    }
+
+    func updateDisplayName(_ name: String) async {
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !n.isEmpty, let c = client else { return }
+        if (try? await c.setDisplayName(name: n)) != nil { displayName = n }
+    }
+
+    func uploadAvatar(_ data: Data) async -> Bool {
+        guard let c = client else { return false }
+        do {
+            try await c.uploadAvatar(mimeType: "image/jpeg", data: data)
+            avatarUrl = (try? await c.avatarUrl()) ?? nil
+            return true
+        } catch { return false }
     }
 
     func acceptInvite(roomId: String) async {
@@ -453,7 +497,7 @@ func describe(content: TimelineItemContent) -> String {
         case .sticker: return "[贴纸]"
         case .poll: return "[投票]"
         case .redacted: return "消息已撤回"
-        case .unableToDecrypt: return "无法解密的消息"
+        case .unableToDecrypt: return "🔒 加密消息"
         default: return ""
         }
     case .roomMembership: return "成员变动"

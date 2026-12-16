@@ -9,6 +9,9 @@ packages:
   MatrixRustSDK:
     url: https://github.com/matrix-org/matrix-rust-components-swift
     exactVersion: 26.12.07
+  LiveKit:
+    url: https://github.com/livekit/client-sdk-swift
+    exactVersion: 2.21.0
 settings:
   base:
     SWIFT_VERSION: "5.0"
@@ -25,6 +28,7 @@ targets:
       - Shared
     dependencies:
       - package: MatrixRustSDK
+      - package: LiveKit
       - target: ParleyNSE
         embed: true
     entitlements:
@@ -37,7 +41,8 @@ targets:
       properties:
         CFBundleDisplayName: Parley
         UILaunchScreen: {}
-        UIBackgroundModes: [remote-notification]
+        UIBackgroundModes: [remote-notification, voip, audio]
+        NSMicrophoneUsageDescription: 语音通话需要使用麦克风
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         ITSAppUsesNonExemptEncryption: false

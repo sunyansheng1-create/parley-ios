@@ -24,9 +24,12 @@ final class NotificationService: UNNotificationServiceExtension {
 
     private static func enrich(_ content: UNMutableNotificationContent,
                                userInfo: [AnyHashable: Any]) async -> UNNotificationContent {
+        let prefs = Config.sharedDefaults
+        let showPreview = prefs.object(forKey: "showPreview") as? Bool ?? true
+        let withSound = prefs.object(forKey: "notifySound") as? Bool ?? true
         content.title = "Parley"
         content.body = "你有一条新消息"
-        content.sound = .default
+        content.sound = withSound ? .default : nil
         guard let roomId = userInfo["room_id"] as? String,
               let eventId = userInfo["event_id"] as? String,
               let stored = SessionStore.load() else { return content }
@@ -67,6 +70,7 @@ final class NotificationService: UNNotificationServiceExtension {
                         }
                     }
                 }
+                if !showPreview { body = "发来一条新消息" }
                 if isGroup {
                     content.title = item.roomInfo.displayName
                     content.body = "\(sender): \(body)"

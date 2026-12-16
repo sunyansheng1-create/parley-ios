@@ -9,6 +9,7 @@ enum ChatItemKind {
     case image(source: MediaSource, caption: String?, width: Int?, height: Int?)
     case file(source: MediaSource, name: String, size: UInt64?, mime: String?)
     case other(String)
+    case undecrypted
     case system(String)
     case date(Date)
     case readMarker
@@ -23,6 +24,23 @@ struct ChatItem: Identifiable {
     var time: Date = Date()
     var state: String = ""      // "" sent, "sending", "failed"
     var eventOrTx: EventOrTransactionId?
+    var eventId: String?
+    var reactions: [ReactionChip] = []
+    var reply: ReplyInfo?
+    var edited = false
+    var canEdit = false
+}
+
+struct ReactionChip: Identifiable {
+    var id: String { key }
+    let key: String
+    let count: Int
+    let mine: Bool
+}
+
+struct ReplyInfo {
+    let sender: String
+    let text: String
 }
 
 private final class TLListener: TimelineListener, @unchecked Sendable {
@@ -39,10 +57,16 @@ final class TimelineModel: ObservableObject {
     @Published var sending: Int = 0
     @Published var previewURL: URL?
     @Published var downloading: Bool = false
+    @Published var isDirect = false
+    @Published var peerUserId: String?
+    @Published var peerName = ""
+    @Published var replyTo: ChatItem?
+    @Published var editing: ChatItem?
 
     let roomId: String
     private let room: Room
     private let client: Client
+    private let myId: String
     private var timeline: Timeline?
     private var handle: TaskHandle?
     private var raw: [TimelineItem] = []
@@ -53,6 +77,7 @@ final class TimelineModel: ObservableObject {
     init(room: Room, client: Client) {
         self.room = room
         self.client = client
+        self.myId = (try? client.userId()) ?? ""
         self.roomId = room.id()
         self.title = room.displayName() ?? room.id()
     }
@@ -62,6 +87,14 @@ final class TimelineModel: ObservableObject {
         do {
             let tl = try await room.timeline()
             timeline = tl
+            if let info = try? await room.roomInfo() {
+                isDirect = info.isDirect
+                let me = (try? client.userId()) ?? ""
+                if info.isDirect, let hero = info.heroes.first(where: { $0.userId != me }) {
+                    peerUserId = hero.userId
+                    peerName = hero.displayName ?? Config.shortName(hero.userId)
+                }
+            }
             handle = await tl.addListener(listener: TLListener { [weak self] diffs in
                 Task { @MainActor in self?.apply(diffs) }
             })
@@ -110,11 +143,11 @@ final class TimelineModel: ObservableObject {
             case .reset(let v): raw = v
             }
         }
-        items = raw.compactMap { Self.map($0) }
+        items = Self.collapseUndecrypted(raw.compactMap { Self.map($0, me: myId) })
         Task { await markRead() }
     }
 
-    private static func map(_ item: TimelineItem) -> ChatItem? {
+    private static func map(_ item: TimelineItem, me: String = "") -> ChatItem? {
         let uid = item.uniqueId().id
         if let v = item.asVirtual() {
             switch v {
@@ -132,6 +165,11 @@ final class TimelineModel: ObservableObject {
         base.isOwn = ev.isOwn
         base.time = Date(timeIntervalSince1970: Double(ev.timestamp) / 1000)
         base.eventOrTx = ev.eventOrTransactionId
+        if case .eventId(let eid) = ev.eventOrTransactionId { base.eventId = eid }
+        base.canEdit = ev.isEditable
+        base.reactions = ev.reactions.map { r in
+            ReactionChip(key: r.key, count: r.senders.count, mine: r.senders.contains { $0.senderId == me })
+        }
         if case .ready(let name, _, _, _, _) = ev.senderProfile { base.senderName = name ?? ev.sender }
         else { base.senderName = ev.sender }
         if let s = ev.localSendState {
@@ -145,6 +183,17 @@ final class TimelineModel: ObservableObject {
         case .msgLike(let c):
             switch c.kind {
             case .message(let m):
+                base.edited = m.isEdited
+                if let r = c.inReplyTo {
+                    switch r.event() {
+                    case .ready(let content, let sender, let profile, _, _):
+                        var who = sender
+                        if case .ready(let n, _, _, _, _) = profile { who = n ?? sender }
+                        base.reply = ReplyInfo(sender: who, text: String(describe(content: content).prefix(80)))
+                    default:
+                        base.reply = ReplyInfo(sender: "", text: "原消息")
+                    }
+                }
                 switch m.msgType {
                 case .text(let t): base.kind = .text(t.body)
                 case .notice(let t): base.kind = .text(t.body)
@@ -159,7 +208,7 @@ final class TimelineModel: ObservableObject {
                 default: base.kind = .text(m.body)
                 }
             case .redacted: base.kind = .system("消息已撤回")
-            case .unableToDecrypt: base.kind = .system("无法解密此消息")
+            case .unableToDecrypt: base.kind = .undecrypted
             case .sticker: base.kind = .other("[贴纸]")
             case .poll: base.kind = .other("[投票]")
             default: return nil
@@ -185,8 +234,18 @@ final class TimelineModel: ObservableObject {
     func send(text: String) async {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, let tl = timeline else { return }
+        let reply = replyTo
+        let edit = editing
+        replyTo = nil
+        editing = nil
         do {
-            _ = try await tl.send(msg: messageEventContentFromMarkdown(md: t))
+            if let edit, let id = edit.eventOrTx {
+                try await tl.edit(eventOrTransactionId: id, newContent: .roomMessage(content: messageEventContentFromMarkdown(md: t)))
+            } else if let eid = reply?.eventId {
+                _ = try await tl.sendReply(msg: messageEventContentFromMarkdown(md: t), eventId: eid)
+            } else {
+                _ = try await tl.send(msg: messageEventContentFromMarkdown(md: t))
+            }
         } catch {
             self.error = "发送失败：\(error.localizedDescription)"
         }
@@ -244,6 +303,36 @@ final class TimelineModel: ObservableObject {
         } catch {
             self.error = "发送图片失败：\(error.localizedDescription)"
         }
+    }
+
+    func toggleReaction(_ item: ChatItem, key: String) async {
+        guard let id = item.eventOrTx, let tl = timeline else { return }
+        _ = try? await tl.toggleReaction(itemId: id, key: key)
+    }
+
+    /// Runs of messages we cannot decrypt (old history, sent before this device existed)
+    /// are folded into a single quiet line instead of flooding the chat.
+    private static func collapseUndecrypted(_ items: [ChatItem]) -> [ChatItem] {
+        var out: [ChatItem] = []
+        var run = 0
+        var first: ChatItem?
+        func flush() {
+            guard run > 0, var f = first else { return }
+            f.kind = .system("🔒 \(run) 条加密消息无法查看（发送于本设备登录之前）")
+            out.append(f)
+            run = 0; first = nil
+        }
+        for it in items {
+            if case .undecrypted = it.kind {
+                if first == nil { first = it }
+                run += 1
+            } else {
+                flush()
+                out.append(it)
+            }
+        }
+        flush()
+        return out
     }
 
     func retry(_ item: ChatItem) async {

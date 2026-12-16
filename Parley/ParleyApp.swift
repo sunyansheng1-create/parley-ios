@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        MainActor.assumeIsolated { CallManager.shared.start() }
         return true
     }
 
@@ -45,12 +46,16 @@ extension Notification.Name {
 struct ParleyApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @StateObject private var model = AppModel()
+    @StateObject private var call = CallManager.shared
+    @ObservedObject private var settings = AppSettings.shared
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environmentObject(model)
+                .environmentObject(call)
+                .preferredColorScheme(settings.theme.scheme)
                 .task {
                     delegate.onToken = { hex in
                         Task { @MainActor in model.setPushToken(hex) }
@@ -64,6 +69,7 @@ struct ParleyApp: App {
                     Task {
                         if phase == .active {
                             await model.resumeSync()
+                            call.appBecameActive()
                             if model.phase == .loggedIn { await model.refreshPushRegistration(requestIfNeeded: true) }
                         } else if phase == .background {
                             await model.pauseSync()

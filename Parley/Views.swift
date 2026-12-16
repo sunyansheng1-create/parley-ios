@@ -8,16 +8,25 @@ import MatrixRustSDK
 
 struct RootView: View {
     @EnvironmentObject var model: AppModel
+    @EnvironmentObject var call: CallManager
 
     var body: some View {
-        switch model.phase {
-        case .launching:
-            ProgressView("Parley").progressViewStyle(.circular)
-        case .loggedOut:
-            LoginView()
-        case .loggedIn:
-            RoomListView()
+        Group {
+            switch model.phase {
+            case .launching:
+                ProgressView("Parley").progressViewStyle(.circular)
+            case .loggedOut:
+                LoginView()
+            case .loggedIn:
+                RoomListView()
+            }
         }
+        .fullScreenCover(isPresented: Binding(get: { call.phase != .idle }, set: { _ in })) {
+            CallScreen()
+        }
+        .alert("提示", isPresented: Binding(get: { call.alertMessage != nil }, set: { if !$0 { call.alertMessage = nil } })) {
+            Button("好") { call.alertMessage = nil }
+        } message: { Text(call.alertMessage ?? "") }
     }
 }
 
@@ -124,10 +133,20 @@ struct RoomListView: View {
                         InviteRow(room: r)
                     } else {
                         NavigationLink(value: r.id) { RoomRow(room: r) }
-                            .swipeActions {
+                            .swipeActions(edge: .trailing) {
                                 Button(role: .destructive) {
                                     Task { await model.leaveRoom(roomId: r.id) }
                                 } label: { Label("退出", systemImage: "rectangle.portrait.and.arrow.right") }
+                                Button {
+                                    Task { await model.setMuted(roomId: r.id, muted: !r.isMuted) }
+                                } label: { Label(r.isMuted ? "取消静音" : "静音", systemImage: r.isMuted ? "bell" : "bell.slash") }
+                                    .tint(.orange)
+                            }
+                            .swipeActions(edge: .leading) {
+                                Button {
+                                    Task { await model.setFavourite(roomId: r.id, favourite: !r.isFavourite) }
+                                } label: { Label(r.isFavourite ? "取消置顶" : "置顶", systemImage: r.isFavourite ? "pin.slash" : "pin") }
+                                    .tint(.blue)
                             }
                     }
                 }
@@ -175,7 +194,9 @@ struct RoomRow: View {
             AvatarView(url: room.avatarUrl, name: room.name, size: 48)
             VStack(alignment: .leading, spacing: 3) {
                 HStack {
+                    if room.isFavourite { Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.secondary) }
                     Text(room.name).font(.headline).lineLimit(1)
+                    if room.isMuted { Image(systemName: "bell.slash.fill").font(.caption2).foregroundStyle(.secondary) }
                     Spacer()
                     if let t = room.timestamp {
                         Text(shortTime(t)).font(.caption).foregroundStyle(.secondary)
@@ -187,7 +208,7 @@ struct RoomRow: View {
                     if room.unread > 0 {
                         Text("\(room.unread)").font(.caption2.bold()).foregroundStyle(.white)
                             .padding(.horizontal, 7).padding(.vertical, 2)
-                            .background(Color.accentColor, in: Capsule())
+                            .background(room.isMuted ? Color.gray : Color.accentColor, in: Capsule())
                     }
                 }
             }
@@ -232,6 +253,7 @@ final class MediaCache {
 
     func image(key: String) -> UIImage? { cache.object(forKey: key as NSString) }
     func store(_ img: UIImage, key: String) { cache.setObject(img, forKey: key as NSString) }
+    func clear() { cache.removeAllObjects() }
 }
 
 struct AvatarView: View {
@@ -316,182 +338,6 @@ struct ChatView: View {
             ChatContent(room: room, client: client)
         } else {
             ProgressView()
-        }
-    }
-}
-
-struct ChatContent: View {
-    @StateObject private var tl: TimelineModel
-    @State private var text = ""
-    @State private var showFileImporter = false
-    @State private var photoItem: PhotosPickerItem?
-    @FocusState private var focused: Bool
-
-    init(room: Room, client: Client) {
-        _tl = StateObject(wrappedValue: TimelineModel(room: room, client: client))
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 6) {
-                        Button("加载更早的消息") { Task { await tl.loadMore() } }
-                            .font(.footnote).padding(.vertical, 6)
-                        ForEach(tl.items) { item in
-                            ItemView(item: item, tl: tl).id(item.id)
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                }
-                .onChange(of: tl.items.last?.id) { id in
-                    if let id { withAnimation { proxy.scrollTo(id, anchor: .bottom) } }
-                }
-                .scrollDismissesKeyboard(.interactively)
-            }
-            if tl.sending > 0 || tl.downloading {
-                HStack(spacing: 8) {
-                    ProgressView()
-                    Text(tl.downloading ? "正在下载…" : "正在发送文件…").font(.footnote).foregroundStyle(.secondary)
-                }.padding(6)
-            }
-            Divider()
-            HStack(alignment: .bottom, spacing: 8) {
-                Menu {
-                    Button { showFileImporter = true } label: { Label("文件", systemImage: "doc") }
-                } label: {
-                    Image(systemName: "paperclip").font(.title3).padding(8)
-                }
-                PhotosPicker(selection: $photoItem, matching: .images) {
-                    Image(systemName: "photo").font(.title3).padding(8)
-                }
-                TextField("消息", text: $text, axis: .vertical)
-                    .lineLimit(1...5)
-                    .focused($focused)
-                    .padding(8)
-                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 16))
-                Button {
-                    let t = text; text = ""
-                    Task { await tl.send(text: t) }
-                } label: {
-                    Image(systemName: "arrow.up.circle.fill").font(.system(size: 30))
-                }
-                .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            .padding(8)
-        }
-        .navigationTitle(tl.title)
-        .navigationBarTitleDisplayMode(.inline)
-        .task { await tl.start() }
-        .onDisappear { tl.stop() }
-        .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { res in
-            if case .success(let urls) = res {
-                Task { for u in urls { await tl.sendFile(url: u) } }
-            }
-        }
-        .onChange(of: photoItem) { item in
-            guard let item else { return }
-            Task {
-                if let data = try? await item.loadTransferable(type: Data.self) {
-                    let type = item.supportedContentTypes.first
-                    let ext = type?.preferredFilenameExtension ?? "jpg"
-                    let mime = type?.preferredMIMEType ?? "image/jpeg"
-                    await tl.sendImageData(data, filename: "IMG_\(Int(Date().timeIntervalSince1970)).\(ext)", mime: mime)
-                }
-                photoItem = nil
-            }
-        }
-        .quickLookPreview($tl.previewURL)
-        .alert("提示", isPresented: Binding(get: { tl.error != nil }, set: { if !$0 { tl.error = nil } })) {
-            Button("好") { tl.error = nil }
-        } message: { Text(tl.error ?? "") }
-    }
-}
-
-struct ItemView: View {
-    let item: ChatItem
-    @ObservedObject var tl: TimelineModel
-
-    var body: some View {
-        switch item.kind {
-        case .date(let d):
-            Text(d.formatted(date: .abbreviated, time: .omitted))
-                .font(.caption).foregroundStyle(.secondary).padding(.vertical, 6)
-        case .system(let s):
-            Text(s).font(.caption).foregroundStyle(.secondary).padding(.vertical, 2)
-        case .readMarker:
-            EmptyView()
-        default:
-            bubble
-        }
-    }
-
-    private var bubble: some View {
-        HStack(alignment: .bottom, spacing: 6) {
-            if item.isOwn { Spacer(minLength: 48) }
-            VStack(alignment: item.isOwn ? .trailing : .leading, spacing: 2) {
-                if !item.isOwn {
-                    Text(item.senderName).font(.caption).foregroundStyle(.secondary)
-                }
-                content
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(item.isOwn ? Color.accentColor : Color(.secondarySystemBackground),
-                                in: RoundedRectangle(cornerRadius: 16))
-                    .foregroundStyle(item.isOwn ? Color.white : Color.primary)
-                    .contextMenu {
-                        if case .text(let t) = item.kind {
-                            Button { UIPasteboard.general.string = t } label: { Label("复制", systemImage: "doc.on.doc") }
-                        }
-                        if item.isOwn {
-                            Button(role: .destructive) { Task { await tl.redact(item) } } label: {
-                                Label("撤回", systemImage: "trash")
-                            }
-                        }
-                    }
-                HStack(spacing: 4) {
-                    Text(item.time.formatted(date: .omitted, time: .shortened))
-                    if item.state == "sending" { Image(systemName: "clock") }
-                    if item.state == "failed" {
-                        Button { Task { await tl.retry(item) } } label: {
-                            Label("发送失败，点击重试", systemImage: "exclamationmark.circle").foregroundStyle(.red)
-                        }
-                    }
-                }
-                .font(.caption2).foregroundStyle(.secondary)
-            }
-            if !item.isOwn { Spacer(minLength: 48) }
-        }
-    }
-
-    @ViewBuilder private var content: some View {
-        switch item.kind {
-        case .text(let t): Text(t).textSelection(.enabled)
-        case .emote(let t): Text("* \(item.senderName) \(t)").italic()
-        case .other(let t): Text(t)
-        case .image(let src, let cap, let w, let h):
-            VStack(alignment: .leading, spacing: 4) {
-                let ratio = (w != nil && h != nil && h! > 0) ? CGFloat(w!) / CGFloat(h!) : 1.3
-                RemoteImageView(source: src)
-                    .frame(width: 220, height: 220 / max(ratio, 0.4))
-                    .onTapGesture {
-                        Task { await tl.openFile(source: src, name: cap ?? "image.jpg", mime: "image/jpeg") }
-                    }
-                if let cap, !cap.isEmpty { Text(cap) }
-            }
-        case .file(let src, let name, let size, let mime):
-            Button {
-                Task { await tl.openFile(source: src, name: name, mime: mime) }
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "doc.fill").font(.title2)
-                    VStack(alignment: .leading) {
-                        Text(name).lineLimit(2).multilineTextAlignment(.leading)
-                        if let size { Text(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)).font(.caption) }
-                    }
-                }
-                .foregroundStyle(item.isOwn ? Color.white : Color.primary)
-            }
-        default: EmptyView()
         }
     }
 }
@@ -675,52 +521,3 @@ struct NewChatView: View {
     }
 }
 
-// MARK: - Settings
-
-struct SettingsView: View {
-    @EnvironmentObject var model: AppModel
-    @Environment(\.dismiss) private var dismiss
-    @State private var testing = false
-    @State private var testResult: String?
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section("账号") {
-                    LabeledContent("名称", value: model.displayName)
-                    LabeledContent("用户名", value: Config.shortName(model.userId))
-                    LabeledContent("服务器", value: Config.homeserver.replacingOccurrences(of: "https://", with: ""))
-                }
-                Section("状态") {
-                    LabeledContent("同步", value: model.syncState.isEmpty ? "-" : model.syncState)
-                    LabeledContent("通知权限", value: model.notificationAuth)
-                    LabeledContent("推送", value: model.pushStatus.isEmpty ? "未注册" : model.pushStatus)
-                    if !model.apnsError.isEmpty {
-                        Text("苹果推送注册失败：\(model.apnsError)").font(.footnote).foregroundStyle(.red)
-                    }
-                    LabeledContent("设备令牌", value: model.pushToken.isEmpty ? "未获取" : "…" + model.pushToken.suffix(8))
-                    Button(testing ? "发送中…" : "发送测试推送") {
-                        Task {
-                            testing = true
-                            testResult = await model.sendTestPush()
-                            testing = false
-                        }
-                    }
-                    .disabled(testing)
-                    if let r = testResult { Text(r).font(.footnote).foregroundStyle(.secondary) }
-                }
-                Section {
-                    Button("退出登录", role: .destructive) {
-                        Task { await model.logout(); dismiss() }
-                    }
-                }
-                Section {
-                    LabeledContent("版本", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
-                }
-            }
-            .navigationTitle("设置")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
-        }
-    }
-}
