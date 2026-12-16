@@ -1,0 +1,7 @@
+build/
+*.xcodeproj
+DerivedData/
+.DS_Store
+*.p8
+secrets/
+__pycache__/

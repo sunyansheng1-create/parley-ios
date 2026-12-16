@@ -1,0 +1,331 @@
+import Foundation
+import SwiftUI
+import UIKit
+import MatrixRustSDK
+
+struct RoomSummary: Identifiable, Equatable {
+    let id: String
+    var name: String
+    var avatarUrl: String?
+    var lastMessage: String
+    var timestamp: Date?
+    var unread: Int
+    var isDirect: Bool
+    var isInvite: Bool
+
+    static func == (l: RoomSummary, r: RoomSummary) -> Bool {
+        l.id == r.id && l.name == r.name && l.avatarUrl == r.avatarUrl && l.lastMessage == r.lastMessage
+            && l.timestamp == r.timestamp && l.unread == r.unread && l.isInvite == r.isInvite
+    }
+}
+
+private final class RoomListListener: RoomListEntriesListener, @unchecked Sendable {
+    let handler: @Sendable ([RoomListEntriesUpdate]) -> Void
+    init(_ h: @escaping @Sendable ([RoomListEntriesUpdate]) -> Void) { handler = h }
+    func onUpdate(roomEntriesUpdate: [RoomListEntriesUpdate]) { handler(roomEntriesUpdate) }
+}
+
+private final class SyncStateListener: SyncServiceStateObserver, @unchecked Sendable {
+    let handler: @Sendable (SyncServiceState) -> Void
+    init(_ h: @escaping @Sendable (SyncServiceState) -> Void) { handler = h }
+    func onUpdate(state: SyncServiceState) { handler(state) }
+}
+
+@MainActor
+final class AppModel: ObservableObject {
+    enum Phase { case launching, loggedOut, loggedIn }
+
+    @Published var phase: Phase = .launching
+    @Published var isBusy = false
+    @Published var loginError: String?
+    @Published var rooms: [RoomSummary] = []
+    @Published var syncState: String = ""
+    @Published var userId: String = ""
+    @Published var displayName: String = ""
+    @Published var pushStatus: String = ""
+
+    private(set) var client: Client?
+    private var syncService: SyncService?
+    private var roomObjects: [Room] = []
+    private var entriesResult: RoomListEntriesWithDynamicAdaptersResult?
+    private var entriesHandle: TaskHandle?
+    private var syncStateHandle: TaskHandle?
+    private var pendingPushToken: String?
+    private var refreshTask: Task<Void, Never>?
+
+    // MARK: - Lifecycle
+
+    func bootstrap() async {
+        guard phase == .launching else { return }
+        guard let stored = SessionStore.load() else {
+            phase = .loggedOut
+            return
+        }
+        do {
+            let c = try await ClientFactory.restore(holder: "main", stored: stored)
+            await attach(client: c)
+        } catch {
+            loginError = "恢复登录失败：\(error.localizedDescription)"
+            phase = .loggedOut
+        }
+    }
+
+    func login(username: String, password: String) async {
+        guard !isBusy else { return }
+        isBusy = true
+        loginError = nil
+        defer { isBusy = false }
+        do {
+            SessionStore.clear()
+            let passphrase = UUID().uuidString + UUID().uuidString
+            let c = try await ClientFactory.builder(holder: "main", passphrase: passphrase)
+                .homeserverUrl(url: Config.homeserver)
+                .build()
+            try await c.login(username: username.trimmingCharacters(in: .whitespaces),
+                              password: password,
+                              initialDeviceName: "Parley iOS",
+                              deviceId: nil)
+            let session = try c.session()
+            SessionStore.save(StoredSession(session: session, passphrase: passphrase))
+            await attach(client: c)
+        } catch {
+            loginError = "登录失败：\(error.localizedDescription)"
+            SessionStore.clear()
+        }
+    }
+
+    func logout() async {
+        refreshTask?.cancel()
+        await syncService?.stop()
+        syncService = nil
+        entriesHandle = nil
+        entriesResult = nil
+        syncStateHandle = nil
+        roomObjects = []
+        rooms = []
+        if let c = client {
+            try? await c.logout()
+        }
+        client = nil
+        SessionStore.clear()
+        phase = .loggedOut
+    }
+
+    private func attach(client c: Client) async {
+        client = c
+        userId = (try? c.userId()) ?? ""
+        displayName = (try? await c.displayName()) ?? userId
+        phase = .loggedIn
+        await startSync()
+        await registerPushIfPossible()
+    }
+
+    // MARK: - Sync
+
+    private func startSync() async {
+        guard let c = client else { return }
+        do {
+            let service = try await c.syncService().finish()
+            syncService = service
+            syncStateHandle = service.state(listener: SyncStateListener { [weak self] state in
+                Task { @MainActor in self?.syncState = "\(state)" }
+            })
+            let list = try await service.roomListService().allRooms()
+            let result = list.entriesWithDynamicAdapters(pageSize: 200, listener: RoomListListener { [weak self] updates in
+                Task { @MainActor in self?.apply(updates) }
+            })
+            entriesResult = result
+            entriesHandle = result.entriesStream()
+            _ = result.controller().setFilter(kind: .all(filters: [.nonLeft, .nonSpace]))
+            await service.start()
+        } catch {
+            syncState = "同步失败：\(error.localizedDescription)"
+        }
+    }
+
+    func resumeSync() async {
+        guard phase == .loggedIn else { return }
+        await syncService?.start()
+    }
+
+    func pauseSync() async {
+        await syncService?.stop()
+    }
+
+    private func apply(_ updates: [RoomListEntriesUpdate]) {
+        for u in updates {
+            switch u {
+            case .append(let values): roomObjects.append(contentsOf: values)
+            case .clear: roomObjects.removeAll()
+            case .pushFront(let v): roomObjects.insert(v, at: 0)
+            case .pushBack(let v): roomObjects.append(v)
+            case .popFront: if !roomObjects.isEmpty { roomObjects.removeFirst() }
+            case .popBack: if !roomObjects.isEmpty { roomObjects.removeLast() }
+            case .insert(let i, let v): roomObjects.insert(v, at: min(Int(i), roomObjects.count))
+            case .set(let i, let v): if Int(i) < roomObjects.count { roomObjects[Int(i)] = v }
+            case .remove(let i): if Int(i) < roomObjects.count { roomObjects.remove(at: Int(i)) }
+            case .truncate(let n): if Int(n) < roomObjects.count { roomObjects.removeLast(roomObjects.count - Int(n)) }
+            case .reset(let values): roomObjects = values
+            }
+        }
+        scheduleRefresh()
+    }
+
+    private func scheduleRefresh() {
+        refreshTask?.cancel()
+        let snapshot = roomObjects
+        refreshTask = Task { [weak self] in
+            var out: [RoomSummary] = []
+            for room in snapshot {
+                if Task.isCancelled { return }
+                if let s = await AppModel.summary(of: room) { out.append(s) }
+            }
+            out.sort { ($0.timestamp ?? .distantPast) > ($1.timestamp ?? .distantPast) }
+            if Task.isCancelled { return }
+            await MainActor.run { self?.rooms = out }
+        }
+    }
+
+    nonisolated private static func summary(of room: Room) async -> RoomSummary? {
+        guard let info = try? await room.roomInfo() else { return nil }
+        var last = ""
+        var ts: Date?
+        let latest = await room.latestEvent()
+        switch latest {
+        case .remote(let timestamp, _, _, _, let content):
+            last = describe(content: content)
+            ts = Date(timeIntervalSince1970: Double(timestamp) / 1000)
+        case .local(let timestamp, _, _, let content, _):
+            last = describe(content: content)
+            ts = Date(timeIntervalSince1970: Double(timestamp) / 1000)
+        case .remoteInvite:
+            last = "邀请你加入"
+        case .none:
+            break
+        }
+        let invited = info.membership == .invited
+        return RoomSummary(id: info.id,
+                           name: info.displayName ?? info.rawName ?? info.id,
+                           avatarUrl: info.avatarUrl,
+                           lastMessage: last,
+                           timestamp: ts,
+                           unread: Int(info.numUnreadMessages),
+                           isDirect: info.isDirect,
+                           isInvite: invited)
+    }
+
+    func room(id: String) -> Room? {
+        roomObjects.first { $0.id() == id } ?? (try? client?.getRoom(roomId: id)) ?? nil
+    }
+
+    // MARK: - Chat creation
+
+    func openDirectChat(with userId: String) async throws -> String {
+        guard let c = client else { throw AppError.notLoggedIn }
+        if let existing = try c.getDmRoom(userId: userId) { return existing.id() }
+        let params = CreateRoomParameters(name: nil,
+                                          topic: nil,
+                                          isEncrypted: false,
+                                          isDirect: true,
+                                          visibility: .private,
+                                          preset: .trustedPrivateChat,
+                                          invite: [userId])
+        let roomId = try await c.createRoom(request: params)
+        _ = try? await c.awaitRoomRemoteEcho(roomId: roomId)
+        return roomId
+    }
+
+    func createGroup(name: String, members: [String]) async throws -> String {
+        guard let c = client else { throw AppError.notLoggedIn }
+        let params = CreateRoomParameters(name: name,
+                                          topic: nil,
+                                          isEncrypted: false,
+                                          isDirect: false,
+                                          visibility: .private,
+                                          preset: .privateChat,
+                                          invite: members)
+        let roomId = try await c.createRoom(request: params)
+        _ = try? await c.awaitRoomRemoteEcho(roomId: roomId)
+        return roomId
+    }
+
+    func acceptInvite(roomId: String) async {
+        guard let r = room(id: roomId) else { return }
+        try? await r.join()
+    }
+
+    func declineInvite(roomId: String) async {
+        guard let r = room(id: roomId) else { return }
+        try? await r.leave()
+    }
+
+    func leaveRoom(roomId: String) async {
+        guard let r = room(id: roomId) else { return }
+        try? await r.leave()
+    }
+
+    func searchUsers(_ term: String) async -> [UserProfile] {
+        guard let c = client, term.count >= 1 else { return [] }
+        let res = try? await c.searchUsers(searchTerm: term, limit: 20)
+        return (res?.results ?? []).filter { $0.userId != userId }
+    }
+
+    // MARK: - Push
+
+    func setPushToken(_ hex: String) {
+        pendingPushToken = hex
+        Task { await registerPushIfPossible() }
+    }
+
+    func registerPushIfPossible() async {
+        guard let c = client, let token = pendingPushToken else { return }
+        let payload = #"{"aps":{"mutable-content":1,"alert":{"title":"Parley","body":"New message"},"sound":"default"}}"#
+        do {
+            try await c.setPusher(
+                identifiers: PusherIdentifiers(pushkey: token, appId: Config.pushAppID),
+                kind: .http(data: HttpPusherData(url: Config.pushGatewayURL,
+                                                 format: .eventIdOnly,
+                                                 defaultPayload: payload)),
+                appDisplayName: Config.appName,
+                deviceDisplayName: UIDevice.current.name,
+                profileTag: nil,
+                lang: "zh",
+                append: false)
+            pushStatus = "推送已注册"
+        } catch {
+            pushStatus = "推送注册失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+enum AppError: LocalizedError {
+    case notLoggedIn
+    var errorDescription: String? { "尚未登录" }
+}
+
+/// Short human-readable description of a timeline content (used for list previews and notifications).
+func describe(content: TimelineItemContent) -> String {
+    switch content {
+    case .msgLike(let c):
+        switch c.kind {
+        case .message(let m):
+            switch m.msgType {
+            case .image: return "[图片]"
+            case .file(let f): return "[文件] \(f.filename)"
+            case .video: return "[视频]"
+            case .audio: return "[语音]"
+            case .location: return "[位置]"
+            default: return m.body
+            }
+        case .sticker: return "[贴纸]"
+        case .poll: return "[投票]"
+        case .redacted: return "消息已撤回"
+        case .unableToDecrypt: return "无法解密的消息"
+        default: return ""
+        }
+    case .roomMembership: return "成员变动"
+    case .rtcNotification: return "[通话]"
+    case .callInvite: return "[通话]"
+    default: return ""
+    }
+}

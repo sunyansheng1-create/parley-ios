@@ -1,0 +1,291 @@
+import Foundation
+import SwiftUI
+import UIKit
+import MatrixRustSDK
+
+enum ChatItemKind {
+    case text(String)
+    case emote(String)
+    case image(source: MediaSource, caption: String?, width: Int?, height: Int?)
+    case file(source: MediaSource, name: String, size: UInt64?, mime: String?)
+    case other(String)
+    case system(String)
+    case date(Date)
+    case readMarker
+}
+
+struct ChatItem: Identifiable {
+    let id: String
+    var kind: ChatItemKind
+    var sender: String = ""
+    var senderName: String = ""
+    var isOwn: Bool = false
+    var time: Date = Date()
+    var state: String = ""      // "" sent, "sending", "failed"
+    var eventOrTx: EventOrTransactionId?
+}
+
+private final class TLListener: TimelineListener, @unchecked Sendable {
+    let handler: @Sendable ([TimelineDiff]) -> Void
+    init(_ h: @escaping @Sendable ([TimelineDiff]) -> Void) { handler = h }
+    func onUpdate(diff: [TimelineDiff]) { handler(diff) }
+}
+
+@MainActor
+final class TimelineModel: ObservableObject {
+    @Published var items: [ChatItem] = []
+    @Published var title: String = ""
+    @Published var error: String?
+    @Published var sending: Int = 0
+    @Published var previewURL: URL?
+    @Published var downloading: Bool = false
+
+    let roomId: String
+    private let room: Room
+    private let client: Client
+    private var timeline: Timeline?
+    private var handle: TaskHandle?
+    private var raw: [TimelineItem] = []
+    private var fileHandle: MediaFileHandle?
+    private var paginating = false
+    private var reachedStart = false
+
+    init(room: Room, client: Client) {
+        self.room = room
+        self.client = client
+        self.roomId = room.id()
+        self.title = room.displayName() ?? room.id()
+    }
+
+    func start() async {
+        guard timeline == nil else { return }
+        do {
+            let tl = try await room.timeline()
+            timeline = tl
+            handle = await tl.addListener(listener: TLListener { [weak self] diffs in
+                Task { @MainActor in self?.apply(diffs) }
+            })
+            await loadMore()
+            await markRead()
+        } catch {
+            self.error = "打开聊天失败：\(error.localizedDescription)"
+        }
+    }
+
+    func stop() {
+        handle = nil
+        timeline = nil
+    }
+
+    func loadMore() async {
+        guard let tl = timeline, !paginating, !reachedStart else { return }
+        paginating = true
+        defer { paginating = false }
+        do {
+            reachedStart = try await tl.paginateBackwards(numEvents: 30)
+        } catch {
+            // ignore; will retry on next trigger
+        }
+    }
+
+    func markRead() async {
+        try? await timeline?.markAsRead(receiptType: .read)
+    }
+
+    // MARK: - Diffs
+
+    private func apply(_ diffs: [TimelineDiff]) {
+        for d in diffs {
+            switch d {
+            case .append(let v): raw.append(contentsOf: v)
+            case .clear: raw.removeAll()
+            case .pushFront(let v): raw.insert(v, at: 0)
+            case .pushBack(let v): raw.append(v)
+            case .popFront: if !raw.isEmpty { raw.removeFirst() }
+            case .popBack: if !raw.isEmpty { raw.removeLast() }
+            case .insert(let i, let v): raw.insert(v, at: min(Int(i), raw.count))
+            case .set(let i, let v): if Int(i) < raw.count { raw[Int(i)] = v }
+            case .remove(let i): if Int(i) < raw.count { raw.remove(at: Int(i)) }
+            case .truncate(let n): if Int(n) < raw.count { raw.removeLast(raw.count - Int(n)) }
+            case .reset(let v): raw = v
+            }
+        }
+        items = raw.compactMap { Self.map($0) }
+        Task { await markRead() }
+    }
+
+    private static func map(_ item: TimelineItem) -> ChatItem? {
+        let uid = item.uniqueId().id
+        if let v = item.asVirtual() {
+            switch v {
+            case .dateDivider(let ts):
+                return ChatItem(id: uid, kind: .date(Date(timeIntervalSince1970: Double(ts) / 1000)))
+            case .readMarker:
+                return nil
+            default:
+                return nil
+            }
+        }
+        guard let ev = item.asEvent() else { return nil }
+        var base = ChatItem(id: uid, kind: .other(""))
+        base.sender = ev.sender
+        base.isOwn = ev.isOwn
+        base.time = Date(timeIntervalSince1970: Double(ev.timestamp) / 1000)
+        base.eventOrTx = ev.eventOrTransactionId
+        if case .ready(let name, _, _, _, _) = ev.senderProfile { base.senderName = name ?? ev.sender }
+        else { base.senderName = ev.sender }
+        if let s = ev.localSendState {
+            switch s {
+            case .notSentYet: base.state = "sending"
+            case .sendingFailed: base.state = "failed"
+            case .sent: base.state = ""
+            }
+        }
+        switch ev.content {
+        case .msgLike(let c):
+            switch c.kind {
+            case .message(let m):
+                switch m.msgType {
+                case .text(let t): base.kind = .text(t.body)
+                case .notice(let t): base.kind = .text(t.body)
+                case .emote(let t): base.kind = .emote(t.body)
+                case .image(let i):
+                    base.kind = .image(source: i.source, caption: i.caption,
+                                       width: i.info?.width.map(Int.init), height: i.info?.height.map(Int.init))
+                case .file(let f):
+                    base.kind = .file(source: f.source, name: f.filename, size: f.info?.size, mime: f.info?.mimetype)
+                case .video(let v): base.kind = .other("[视频] \(v.filename)")
+                case .audio(let a): base.kind = .other("[语音] \(a.filename)")
+                default: base.kind = .text(m.body)
+                }
+            case .redacted: base.kind = .system("消息已撤回")
+            case .unableToDecrypt: base.kind = .system("无法解密此消息")
+            case .sticker: base.kind = .other("[贴纸]")
+            case .poll: base.kind = .other("[投票]")
+            default: return nil
+            }
+        case .roomMembership(let user, let name, let change, _):
+            let who = name ?? user
+            switch change {
+            case .joined: base.kind = .system("\(who) 加入了聊天")
+            case .left: base.kind = .system("\(who) 离开了聊天")
+            case .invited: base.kind = .system("\(who) 被邀请")
+            default: return nil
+            }
+        case .rtcNotification, .callInvite:
+            base.kind = .system("通话")
+        default:
+            return nil
+        }
+        return base
+    }
+
+    // MARK: - Sending
+
+    func send(text: String) async {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, let tl = timeline else { return }
+        do {
+            _ = try await tl.send(msg: messageEventContentFromMarkdown(md: t))
+        } catch {
+            self.error = "发送失败：\(error.localizedDescription)"
+        }
+    }
+
+    func sendFile(url: URL) async {
+        guard let tl = timeline else { return }
+        sending += 1
+        defer { sending -= 1 }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let local = try Self.copyToTemp(url)
+            let size = (try? FileManager.default.attributesOfItem(atPath: local.path)[.size] as? UInt64) ?? nil
+            let mime = Self.mimeType(for: local)
+            let params = UploadParameters(source: .file(filename: local.path),
+                                          caption: nil, formattedCaption: nil, mentions: nil,
+                                          inReplyTo: nil, extraContentJson: nil)
+            let h: SendAttachmentJoinHandle
+            if mime.hasPrefix("image/") {
+                h = try tl.sendImage(params: params, thumbnailSource: nil,
+                                     imageInfo: ImageInfo(height: nil, width: nil, mimetype: mime, size: size,
+                                                          thumbnailInfo: nil, thumbnailSource: nil,
+                                                          blurhash: nil, isAnimated: nil))
+            } else {
+                h = try tl.sendFile(params: params,
+                                    fileInfo: FileInfo(mimetype: mime, size: size,
+                                                       thumbnailInfo: nil, thumbnailSource: nil))
+            }
+            try await h.join()
+        } catch {
+            self.error = "发送文件失败：\(error.localizedDescription)"
+        }
+    }
+
+    func sendImageData(_ data: Data, filename: String, mime: String) async {
+        guard let tl = timeline else { return }
+        sending += 1
+        defer { sending -= 1 }
+        do {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let local = dir.appendingPathComponent(filename)
+            try data.write(to: local)
+            var w: UInt64?, hgt: UInt64?
+            if let img = UIImage(data: data) { w = UInt64(img.size.width * img.scale); hgt = UInt64(img.size.height * img.scale) }
+            let params = UploadParameters(source: .file(filename: local.path),
+                                          caption: nil, formattedCaption: nil, mentions: nil,
+                                          inReplyTo: nil, extraContentJson: nil)
+            let h = try tl.sendImage(params: params, thumbnailSource: nil,
+                                     imageInfo: ImageInfo(height: hgt, width: w, mimetype: mime, size: UInt64(data.count),
+                                                          thumbnailInfo: nil, thumbnailSource: nil,
+                                                          blurhash: nil, isAnimated: nil))
+            try await h.join()
+        } catch {
+            self.error = "发送图片失败：\(error.localizedDescription)"
+        }
+    }
+
+    func retry(_ item: ChatItem) async {
+        guard let id = item.eventOrTx, let tl = timeline else { return }
+        _ = try? await tl.retrySend(itemId: id, target: .event)
+    }
+
+    func redact(_ item: ChatItem) async {
+        guard let id = item.eventOrTx, let tl = timeline else { return }
+        try? await tl.redactEvent(eventOrTransactionId: id, reason: nil)
+    }
+
+    // MARK: - Media
+
+    func openFile(source: MediaSource, name: String, mime: String?) async {
+        downloading = true
+        defer { downloading = false }
+        do {
+            let h = try await client.getMediaFile(mediaSource: source, filename: name,
+                                                  mimeType: mime ?? "application/octet-stream",
+                                                  useCache: true, tempDir: nil, progressWatcher: nil)
+            fileHandle = h
+            previewURL = URL(fileURLWithPath: try h.path())
+        } catch {
+            self.error = "下载失败：\(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Helpers
+
+    private static func copyToTemp(_ url: URL) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dest = dir.appendingPathComponent(url.lastPathComponent)
+        try FileManager.default.copyItem(at: url, to: dest)
+        return dest
+    }
+
+    private static func mimeType(for url: URL) -> String {
+        if let t = UTType(filenameExtension: url.pathExtension), let m = t.preferredMIMEType { return m }
+        return "application/octet-stream"
+    }
+}
+
+import UniformTypeIdentifiers

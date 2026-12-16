@@ -1,0 +1,29 @@
+﻿name: Build (simulator)
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tool versions
+        run: |
+          xcodebuild -version
+          sw_vers
+          ls /Applications | grep -i xcode || true
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate project
+        env:
+          DEVELOPMENT_TEAM: ""
+        run: xcodegen generate
+      - name: Build for simulator
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project Parley.xcodeproj -scheme Parley \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            | tee build.log | xcpretty || (grep -E "error:" build.log | head -50; exit 1)
