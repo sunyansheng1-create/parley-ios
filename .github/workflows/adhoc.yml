@@ -81,6 +81,17 @@ jobs:
           echo "== ents warnings"; grep -i -E "entitlement|aps-environment|capabilit" archive.log | cut -c1-300 | head -30
           xcodebuild -project Parley.xcodeproj -scheme Parley -configuration Release -showBuildSettings 2>/dev/null | grep -E "CODE_SIGN_ENTITLEMENTS|CODE_SIGN_STYLE|CODE_SIGN_IDENTITY|PROVISIONING_PROFILE"
           echo "== embedded profile"; security cms -D -i "$APP/embedded.mobileprovision" | grep -A8 -i "<key>Entitlements" | head -20
+          mkdir -p dist
+          {
+            echo "== xcent files"
+            for x in $(find ~/Library/Developer/Xcode/DerivedData -name "*.xcent" | head -6); do echo "-- $x"; cat "$x"; echo; done
+            echo "== Entitlements blocks in archive.log"
+            grep -n -A25 "^    Entitlements:" archive.log | cut -c1-200 | head -120
+            echo "== codesign lines"
+            grep -n "usr/bin/codesign" archive.log | cut -c1-600 | head -6
+            echo "== app entitlements (archive)"
+            codesign -d --entitlements - "$APP" 2>&1 | head -60
+          } > dist/debug.txt 2>&1 || true
       - name: Export Ad Hoc IPA
         run: |
           cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
@@ -119,6 +130,7 @@ jobs:
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
           # ipa first, built.json last (it is what flips the page to "ready")
           scp -i ~/.ssh/deploy_key dist/Parley.ipa dist/manifest.plist parleydeploy@74.82.193.227:/var/www/im/dl/
+          scp -i ~/.ssh/deploy_key dist/debug.txt parleydeploy@74.82.193.227:/var/www/im/dl/ || true
           scp -i ~/.ssh/deploy_key dist/built.json parleydeploy@74.82.193.227:/var/www/im/dl/
       - name: Cleanup
         if: always()
