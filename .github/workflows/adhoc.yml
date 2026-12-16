@@ -1,0 +1,111 @@
+name: Ad Hoc (direct install)
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even if there are no new devices"
+        type: boolean
+        default: false
+concurrency:
+  group: adhoc
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      need: ${{ steps.c.outputs.need }}
+    steps:
+      - id: c
+        env:
+          API_SECRET: ${{ secrets.PARLEY_API_SECRET }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          n=$(curl -sf -H "Authorization: Bearer $API_SECRET" https://im.koifortune.top/udid/api/pending | python3 -c 'import json,sys;print(len(json.load(sys.stdin)))' || echo 0)
+          echo "pending devices: $n"
+          if [ "$n" -gt 0 ] || [ "$FORCE" = "true" ]; then echo "need=true" >> "$GITHUB_OUTPUT"; else echo "need=false" >> "$GITHUB_OUTPUT"; fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.need == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      DEVELOPMENT_TEAM: ${{ secrets.DEVELOPMENT_TEAM }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      API_SECRET: ${{ secrets.PARLEY_API_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write ASC key
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/asc"
+          printf '%s' "$ASC_KEY_P8" > "$RUNNER_TEMP/asc/AuthKey.p8"
+          chmod 600 "$RUNNER_TEMP/asc/AuthKey.p8"
+          echo "ASC_KEY_PATH=$RUNNER_TEMP/asc/AuthKey.p8" >> "$GITHUB_ENV"
+      - name: Register new devices
+        run: |
+          python3 -m pip install --quiet pyjwt cryptography
+          python3 tools/adhoc_ci.py register
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate project
+        run: xcodegen generate
+      - name: Archive
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -project Parley.xcodeproj -scheme Parley -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Parley.xcarchive" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            | tee archive.log | xcpretty || (grep -E "error:" archive.log | head -50; exit 1)
+      - name: Export Ad Hoc IPA
+        run: |
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>release-testing</string>
+            <key>teamID</key><string>${DEVELOPMENT_TEAM}</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>compileBitcode</key><false/>
+            <key>thinning</key><string>&lt;none&gt;</string>
+          </dict></plist>
+          EOF
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/Parley.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" 2>&1 | tee export.log
+          ls -la "$RUNNER_TEMP/export"
+      - name: Build manifest
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          python3 tools/adhoc_ci.py finalize
+          cp "$RUNNER_TEMP/export/Parley.ipa" dist/Parley.ipa
+      - name: Upload to server
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          # ipa first, built.json last (it is what flips the page to "ready")
+          scp -i ~/.ssh/deploy_key dist/Parley.ipa dist/manifest.plist parleydeploy@74.82.193.227:/var/www/im/dl/
+          scp -i ~/.ssh/deploy_key dist/built.json parleydeploy@74.82.193.227:/var/www/im/dl/
+      - name: Cleanup
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/asc" ~/.ssh/deploy_key

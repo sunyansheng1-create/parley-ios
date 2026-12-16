@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Parley 设备登记</title>
+<style>
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.65 -apple-system,"PingFang SC",sans-serif; color:#14213d; background:#f6f8fc; }
+  .wrap { max-width:520px; margin:0 auto; padding:calc(env(safe-area-inset-top) + 32px) 22px 48px; }
+  h1 { font-size:26px; margin:0 0 6px; }
+  p.sub { color:#5d6b85; margin:0 0 22px; }
+  .card { background:#fff; border-radius:16px; padding:20px 22px; margin-top:18px; box-shadow:0 1px 3px rgba(20,33,61,.07); }
+  input { width:100%; font-size:17px; padding:13px 14px; border:1px solid #cfd9ee; border-radius:12px; margin:8px 0 14px; }
+  button { width:100%; background:#2f6df6; color:#fff; font-size:17px; font-weight:600; border:0; border-radius:14px; padding:15px; }
+  .err { color:#d33; display:none; margin:0 0 10px; }
+  ol { padding-left:20px; margin:8px 0 0; } li { margin:6px 0; }
+  a { color:#2f6df6; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Parley 设备登记</h1>
+  <p class="sub">登记你的 iPhone，才能安装 Parley 测试版。请用 iPhone 的 <b>Safari</b> 打开本页。</p>
+
+  <form class="card" method="get" action="/udid/enroll">
+    <label>团队口令（向管理员索取）</label>
+    <input name="code" type="password" autocomplete="off" required>
+    <p class="err" id="err">口令不对，请重试。</p>
+    <button type="submit">下载登记描述文件</button>
+  </form>
+
+  <div class="card">
+    <b>操作步骤</b>
+    <ol>
+      <li>输入口令，点上面的按钮，Safari 询问时点“允许”。</li>
+      <li>打开 iPhone 的 <b>设置</b>，顶部会出现“已下载描述文件”，点进去，点右上角“安装”，按提示输入锁屏密码。</li>
+      <li>安装完成后会自动回到浏览器，显示你的设备 ID 和登记状态。</li>
+      <li>等待状态变成“可以安装”（通常 10 分钟内），再点“安装 Parley”。</li>
+    </ol>
+    <p style="font-size:13px;color:#5d6b85">这个描述文件只读取设备 ID，不会安装证书、不会修改设置，登记完成后可以在“设置 → 通用 → VPN 与设备管理”里删除。</p>
+  </div>
+  <p style="text-align:center;font-size:13px"><a href="/">返回首页</a> · <a href="/privacy">隐私政策</a></p>
+</div>
+<script>if (location.search.includes('err=1')) document.getElementById('err').style.display='block';</script>
+</body>
+</html>
