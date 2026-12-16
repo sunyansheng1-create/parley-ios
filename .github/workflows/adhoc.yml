@@ -54,6 +54,8 @@ jobs:
         run: brew install xcodegen
       - name: Generate project
         run: xcodegen generate
+      - name: Clear stale development certificates
+        run: python3 tools/adhoc_ci.py revoke_dev
       - name: Archive
         run: |
           set -o pipefail

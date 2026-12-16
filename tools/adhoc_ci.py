@@ -96,5 +96,14 @@ def finalize():
     print("devices baked:", len(udids))
 
 
+def revoke_dev():
+    """Cloud signing creates a throw-away Apple Development cert on every fresh runner;
+    the account only allows a few, so clear them out before building."""
+    for c in asc("/v1/certificates?limit=200").get("data", []):
+        if c["attributes"]["certificateType"] == "DEVELOPMENT":
+            asc("/v1/certificates/" + c["id"], "DELETE", ok=(404,))
+            print("revoked dev cert", c["id"])
+
+
 if __name__ == "__main__":
-    {"register": register, "finalize": finalize}[sys.argv[1]]()
+    {"register": register, "finalize": finalize, "revoke_dev": revoke_dev}[sys.argv[1]]()

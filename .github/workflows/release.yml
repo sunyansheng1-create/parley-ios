@@ -1,6 +1,9 @@
 name: Release (TestFlight)
 on:
   workflow_dispatch:
+concurrency:
+  group: adhoc
+  cancel-in-progress: false
 jobs:
   testflight:
     runs-on: macos-latest
@@ -20,6 +23,14 @@ jobs:
           chmod 600 "$RUNNER_TEMP/asc/AuthKey.p8"
       - name: Generate project
         run: xcodegen generate
+      - name: Clear stale development certificates
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          export ASC_KEY_PATH="$RUNNER_TEMP/asc/AuthKey.p8"
+          python3 -m pip install --quiet --break-system-packages pyjwt cryptography
+          python3 tools/adhoc_ci.py revoke_dev
       - name: Archive
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
