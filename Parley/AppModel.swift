@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import UIKit
+import UserNotifications
 import MatrixRustSDK
 
 struct RoomSummary: Identifiable, Equatable {
@@ -52,6 +53,10 @@ final class AppModel: ObservableObject {
     private var syncStateHandle: TaskHandle?
     private var pendingPushToken: String?
     private var refreshTask: Task<Void, Never>?
+    private var autoJoined = Set<String>()
+    @Published var pushToken: String = ""
+    @Published var notificationAuth: String = "未知"
+    @Published var apnsError: String = ""
 
     // MARK: - Lifecycle
 
@@ -75,6 +80,64 @@ final class AppModel: ObservableObject {
         isBusy = true
         loginError = nil
         defer { isBusy = false }
+        await performLogin(username: username, password: password)
+    }
+
+    /// In-app sign-up: create the account over the plain Matrix API, then log in with it.
+    func register(username: String, password: String) async {
+        guard !isBusy else { return }
+        isBusy = true
+        loginError = nil
+        defer { isBusy = false }
+        let name = username.trimmingCharacters(in: .whitespaces).lowercased()
+        do {
+            try await AppModel.registerAccount(username: name, password: password)
+        } catch {
+            loginError = error.localizedDescription
+            return
+        }
+        await performLogin(username: name, password: password)
+        if phase == .loggedIn {
+            try? await client?.setDisplayName(name: name)
+            displayName = name
+        }
+    }
+
+    nonisolated private static func registerAccount(username: String, password: String) async throws {
+        struct Failure: LocalizedError { let message: String; var errorDescription: String? { message } }
+        let url = URL(string: Config.homeserver + "/_matrix/client/v3/register")!
+        func post(_ body: [String: Any]) async throws -> (Int, [String: Any]) {
+            var r = URLRequest(url: url)
+            r.httpMethod = "POST"
+            r.timeoutInterval = 40
+            r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            r.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (data, resp) = try await URLSession.shared.data(for: r)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+            return (code, obj)
+        }
+        func explain(_ o: [String: Any], _ code: Int) -> String {
+            switch o["errcode"] as? String {
+            case "M_USER_IN_USE": return "这个用户名已经被占用了，换一个试试"
+            case "M_INVALID_USERNAME": return "用户名只能包含小写字母、数字和 . _ -"
+            case "M_WEAK_PASSWORD": return "密码太简单，请至少 8 位并包含字母和数字"
+            case "M_FORBIDDEN": return "当前不开放注册"
+            default: return "注册失败（\(code)）：\((o["error"] as? String) ?? "请稍后重试")"
+            }
+        }
+        var body: [String: Any] = ["username": username, "password": password,
+                                   "inhibit_login": true, "initial_device_display_name": "Parley iOS"]
+        let (c1, o1) = try await post(body)
+        if c1 == 200 { return }
+        guard c1 == 401, let session = o1["session"] as? String else { throw Failure(message: explain(o1, c1)) }
+        body["auth"] = ["type": "m.login.registration_token", "token": Config.registrationToken, "session": session]
+        let (c2, o2) = try await post(body)
+        if c2 == 200 { return }
+        throw Failure(message: explain(o2, c2))
+    }
+
+    private func performLogin(username: String, password: String) async {
         do {
             SessionStore.clear()
             let passphrase = UUID().uuidString + UUID().uuidString
@@ -117,7 +180,7 @@ final class AppModel: ObservableObject {
         displayName = (try? await c.displayName()) ?? userId
         phase = .loggedIn
         await startSync()
-        await registerPushIfPossible()
+        await refreshPushRegistration(requestIfNeeded: true)
     }
 
     // MARK: - Sync
@@ -183,6 +246,12 @@ final class AppModel: ObservableObject {
             out.sort { ($0.timestamp ?? .distantPast) > ($1.timestamp ?? .distantPast) }
             if Task.isCancelled { return }
             await MainActor.run { self?.rooms = out }
+            // One-to-one invites are accepted automatically, like adding a friend.
+            guard let self else { return }
+            for r in out where r.isInvite && r.isDirect {
+                let first = await MainActor.run { self.autoJoined.insert(r.id).inserted }
+                if first, let room = snapshot.first(where: { $0.id() == r.id }) { try? await room.join() }
+            }
         }
     }
 
@@ -264,17 +333,81 @@ final class AppModel: ObservableObject {
         try? await r.leave()
     }
 
+    /// Look a person up by plain user name ("alice"); the server suffix is added for them.
+    func lookupUser(_ input: String) async -> UserProfile? {
+        guard let c = client else { return nil }
+        let id = Config.fullUserId(input)
+        guard id != userId else { return nil }
+        return try? await c.getProfile(userId: id)
+    }
+
     func searchUsers(_ term: String) async -> [UserProfile] {
         guard let c = client, term.count >= 1 else { return [] }
         let res = try? await c.searchUsers(searchTerm: term, limit: 20)
-        return (res?.results ?? []).filter { $0.userId != userId }
+        var out = (res?.results ?? []).filter { $0.userId != userId }
+        // A plain user name like "alice" should always find that exact account.
+        if let exact = await lookupUser(term), !out.contains(where: { $0.userId == exact.userId }) {
+            out.insert(exact, at: 0)
+        }
+        return out
     }
 
     // MARK: - Push
 
     func setPushToken(_ hex: String) {
         pendingPushToken = hex
+        pushToken = hex
+        apnsError = ""
         Task { await registerPushIfPossible() }
+    }
+
+    func setApnsError(_ message: String) {
+        apnsError = message
+    }
+
+    /// Ask for permission (if needed) and make sure iOS hands us an APNs token.
+    func refreshPushRegistration(requestIfNeeded: Bool) async {
+        let center = UNUserNotificationCenter.current()
+        var settings = await center.notificationSettings()
+        if settings.authorizationStatus == .notDetermined && requestIfNeeded {
+            _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
+            settings = await center.notificationSettings()
+        }
+        switch settings.authorizationStatus {
+        case .authorized: notificationAuth = "已允许"
+        case .denied: notificationAuth = "已拒绝（请到 设置 → 通知 → Parley 打开）"
+        case .provisional: notificationAuth = "静默"
+        case .ephemeral: notificationAuth = "临时"
+        case .notDetermined: notificationAuth = "未询问"
+        @unknown default: notificationAuth = "未知"
+        }
+        if settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional {
+            UIApplication.shared.registerForRemoteNotifications()
+        }
+        await registerPushIfPossible()
+    }
+
+    /// Ask our gateway to push to this very device, to check the whole chain APNs -> phone.
+    func sendTestPush() async -> String {
+        guard let token = pendingPushToken else { return "还没有拿到推送令牌" }
+        var r = URLRequest(url: URL(string: Config.pushGatewayURL)!)
+        r.httpMethod = "POST"
+        r.timeoutInterval = 20
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = ["notification": [
+            "event_id": "$test", "room_id": "!test:parley", "prio": "high",
+            "devices": [["app_id": Config.pushAppID, "pushkey": token]]]]
+        r.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: r)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let text = String(data: data, encoding: .utf8) ?? ""
+            if code == 200 && text.contains("\"rejected\":[]") { return "已发出，几秒内应收到通知" }
+            if code == 200 { return "苹果拒绝了这个令牌（可能是签名环境不匹配）" }
+            return "网关返回 \(code)"
+        } catch {
+            return "请求失败：\(error.localizedDescription)"
+        }
     }
 
     func registerPushIfPossible() async {

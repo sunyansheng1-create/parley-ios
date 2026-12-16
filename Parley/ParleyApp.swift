@@ -4,6 +4,7 @@ import MatrixRustSDK
 
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     var onToken: ((String) -> Void)?
+    var onError: ((String) -> Void)?
 
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
@@ -20,6 +21,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     func application(_ application: UIApplication,
                      didFailToRegisterForRemoteNotificationsWithError error: Error) {
         print("APNs registration failed: \(error)")
+        onError?(error.localizedDescription)
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter,
@@ -53,23 +55,21 @@ struct ParleyApp: App {
                     delegate.onToken = { hex in
                         Task { @MainActor in model.setPushToken(hex) }
                     }
+                    delegate.onError = { msg in
+                        Task { @MainActor in model.setApnsError(msg) }
+                    }
                     await model.bootstrap()
-                    await requestPush()
                 }
                 .onChange(of: scenePhase) { phase in
                     Task {
-                        if phase == .active { await model.resumeSync() }
-                        else if phase == .background { await model.pauseSync() }
+                        if phase == .active {
+                            await model.resumeSync()
+                            if model.phase == .loggedIn { await model.refreshPushRegistration(requestIfNeeded: true) }
+                        } else if phase == .background {
+                            await model.pauseSync()
+                        }
                     }
                 }
-        }
-    }
-
-    private func requestPush() async {
-        let center = UNUserNotificationCenter.current()
-        let granted = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
-        if granted {
-            await MainActor.run { UIApplication.shared.registerForRemoteNotifications() }
         }
     }
 }

@@ -7,6 +7,26 @@ enum Config {
     static let pushGatewayURL = "https://im.koifortune.top/_matrix/push/v1/notify"
     static let pushAppID = "com.hkkaifu.parley.ios"
     static let appName = "Parley"
+    static let serverName = "matrix.koifortune.top"
+    /// Supplied automatically during in-app sign-up, so users never type an invite code.
+    /// It only keeps drive-by bots away from the raw /register endpoint.
+    static let registrationToken = "6f31e9d19e356158bf9ef520cec6e807"
+
+    /// "alice" / "@alice" / "@alice:matrix.koifortune.top" -> "@alice:matrix.koifortune.top"
+    static func fullUserId(_ input: String) -> String {
+        var s = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if s.hasPrefix("@") { s.removeFirst() }
+        if s.contains(":") { return "@" + s }
+        return "@\(s):\(serverName)"
+    }
+
+    /// "@alice:matrix.koifortune.top" -> "alice"
+    static func shortName(_ userId: String) -> String {
+        var s = userId
+        if s.hasPrefix("@") { s.removeFirst() }
+        if let i = s.firstIndex(of: ":"), String(s[s.index(after: i)...]) == serverName { s = String(s[..<i]) }
+        return s
+    }
 
     static var containerURL: URL {
         if let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup) {

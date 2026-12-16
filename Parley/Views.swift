@@ -27,41 +27,80 @@ struct LoginView: View {
     @EnvironmentObject var model: AppModel
     @State private var username = ""
     @State private var password = ""
+    @State private var confirm = ""
+    @State private var registering = false
+
+    private var nameOK: Bool {
+        let n = username.trimmingCharacters(in: .whitespaces).lowercased()
+        return n.range(of: "^[a-z0-9._-]{3,24}$", options: .regularExpression) != nil
+    }
+    private var canSubmit: Bool {
+        if model.isBusy || username.isEmpty || password.isEmpty { return false }
+        if registering { return nameOK && password.count >= 8 && password == confirm }
+        return true
+    }
+    private var hint: String? {
+        guard registering else { return nil }
+        if !username.isEmpty && !nameOK { return "用户名为 3-24 位小写字母、数字或 . _ -" }
+        if !password.isEmpty && password.count < 8 { return "密码至少 8 位" }
+        if !confirm.isEmpty && confirm != password { return "两次输入的密码不一致" }
+        return nil
+    }
 
     var body: some View {
-        VStack(spacing: 20) {
-            Spacer()
-            Image(systemName: "bubble.left.and.bubble.right.fill")
-                .font(.system(size: 64))
-                .foregroundStyle(.tint)
-            Text("Parley").font(.largeTitle.bold())
-            Text("内部沟通").foregroundStyle(.secondary)
-            VStack(spacing: 12) {
-                TextField("用户名", text: $username)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .textContentType(.username)
-                    .padding().background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
-                SecureField("密码", text: $password)
-                    .textContentType(.password)
-                    .padding().background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
-            }
-            if let e = model.loginError {
-                Text(e).font(.footnote).foregroundStyle(.red).multilineTextAlignment(.center)
-            }
-            Button {
-                Task { await model.login(username: username, password: password) }
-            } label: {
-                Group {
-                    if model.isBusy { ProgressView() } else { Text("登录").bold() }
+        ScrollView {
+            VStack(spacing: 20) {
+                Spacer(minLength: 40)
+                Image(systemName: "bubble.left.and.bubble.right.fill")
+                    .font(.system(size: 64))
+                    .foregroundStyle(.tint)
+                Text("Parley").font(.largeTitle.bold())
+                Text(registering ? "创建新账号" : "内部沟通").foregroundStyle(.secondary)
+                VStack(spacing: 12) {
+                    TextField(registering ? "用户名（好友用它来找你）" : "用户名", text: $username)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .textContentType(.username)
+                        .padding().background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+                    SecureField(registering ? "密码（至少 8 位）" : "密码", text: $password)
+                        .textContentType(registering ? .newPassword : .password)
+                        .padding().background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+                    if registering {
+                        SecureField("再次输入密码", text: $confirm)
+                            .textContentType(.newPassword)
+                            .padding().background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+                    }
                 }
-                .frame(maxWidth: .infinity).padding()
+                if let h = hint {
+                    Text(h).font(.footnote).foregroundStyle(.orange).multilineTextAlignment(.center)
+                }
+                if let e = model.loginError {
+                    Text(e).font(.footnote).foregroundStyle(.red).multilineTextAlignment(.center)
+                }
+                Button {
+                    Task {
+                        if registering { await model.register(username: username, password: password) }
+                        else { await model.login(username: username, password: password) }
+                    }
+                } label: {
+                    Group {
+                        if model.isBusy { ProgressView() } else { Text(registering ? "注册并登录" : "登录").bold() }
+                    }
+                    .frame(maxWidth: .infinity).padding()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!canSubmit)
+                Button(registering ? "已有账号？去登录" : "没有账号？免费注册") {
+                    registering.toggle()
+                    model.loginError = nil
+                    confirm = ""
+                }
+                .font(.subheadline)
+                Spacer(minLength: 40)
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(username.isEmpty || password.isEmpty || model.isBusy)
-            Spacer()
+            .padding(28)
         }
-        .padding(28)
+        .scrollDismissesKeyboard(.interactively)
     }
 }
 
@@ -71,6 +110,7 @@ struct RoomListView: View {
     @EnvironmentObject var model: AppModel
     @State private var path: [String] = []
     @State private var showNew = false
+    @State private var showAdd = false
     @State private var showSettings = false
 
     var body: some View {
@@ -102,7 +142,16 @@ struct RoomListView: View {
                     Button { showSettings = true } label: { Image(systemName: "gearshape") }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button { showNew = true } label: { Image(systemName: "square.and.pencil") }
+                    Menu {
+                        Button { showNew = true } label: { Label("发起群聊", systemImage: "person.2") }
+                        Button { showAdd = true } label: { Label("添加朋友", systemImage: "person.badge.plus") }
+                    } label: { Image(systemName: "plus.circle") }
+                }
+            }
+            .sheet(isPresented: $showAdd) {
+                AddFriendView { id in
+                    showAdd = false
+                    path = [id]
                 }
             }
             .sheet(isPresented: $showNew) {
@@ -447,6 +496,99 @@ struct ItemView: View {
     }
 }
 
+// MARK: - Add friend
+
+struct AddFriendView: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    var onOpen: (String) -> Void
+
+    @State private var name = ""
+    @State private var found: UserProfile?
+    @State private var searching = false
+    @State private var notFound = false
+    @State private var busy = false
+    @State private var error: String?
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        TextField("输入对方的用户名", text: $name)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .submitLabel(.search)
+                            .focused($focused)
+                            .onSubmit { Task { await search() } }
+                        if !name.isEmpty {
+                            Button { name = ""; found = nil; notFound = false } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                    Button { Task { await search() } } label: {
+                        HStack {
+                            Spacer()
+                            if searching { ProgressView() } else { Text("搜索").bold() }
+                            Spacer()
+                        }
+                    }
+                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || searching)
+                } footer: {
+                    Text("直接输入好友的用户名即可，比如 alice。")
+                }
+
+                if let u = found {
+                    Section {
+                        HStack(spacing: 14) {
+                            AvatarView(url: u.avatarUrl, name: u.displayName ?? Config.shortName(u.userId), size: 56)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(u.displayName ?? Config.shortName(u.userId)).font(.headline)
+                                Text("用户名：\(Config.shortName(u.userId))").font(.subheadline).foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                        Button {
+                            Task { await chat(with: u) }
+                        } label: {
+                            HStack {
+                                Spacer()
+                                if busy { ProgressView() } else { Text("发消息").bold() }
+                                Spacer()
+                            }
+                        }
+                        .disabled(busy)
+                    }
+                } else if notFound {
+                    Section { Text("没有找到「\(name.trimmingCharacters(in: .whitespaces))」，请检查用户名是否正确。").foregroundStyle(.secondary) }
+                }
+                if let error { Text(error).foregroundStyle(.red).font(.footnote) }
+            }
+            .navigationTitle("添加朋友")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
+            .onAppear { focused = true }
+        }
+    }
+
+    private func search() async {
+        let t = name.trimmingCharacters(in: .whitespaces)
+        guard !t.isEmpty else { return }
+        searching = true; found = nil; notFound = false; error = nil
+        defer { searching = false }
+        if let u = await model.lookupUser(t) { found = u } else { notFound = true }
+    }
+
+    private func chat(with u: UserProfile) async {
+        busy = true; defer { busy = false }
+        do { onOpen(try await model.openDirectChat(with: u.userId)) }
+        catch { self.error = "打开聊天失败：\(error.localizedDescription)" }
+    }
+}
+
 // MARK: - New chat
 
 struct NewChatView: View {
@@ -468,7 +610,7 @@ struct NewChatView: View {
                     Section("已选择（\(selected.count)）") {
                         ForEach(selected, id: \.userId) { u in
                             HStack {
-                                Text(u.displayName ?? u.userId)
+                                Text(u.displayName ?? Config.shortName(u.userId))
                                 Spacer()
                                 Button { selected.removeAll { $0.userId == u.userId } } label: {
                                     Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
@@ -486,10 +628,10 @@ struct NewChatView: View {
                             if !selected.contains(where: { $0.userId == u.userId }) { selected.append(u) }
                         } label: {
                             HStack {
-                                AvatarView(url: u.avatarUrl, name: u.displayName ?? u.userId, size: 36)
+                                AvatarView(url: u.avatarUrl, name: u.displayName ?? Config.shortName(u.userId), size: 36)
                                 VStack(alignment: .leading) {
-                                    Text(u.displayName ?? u.userId).foregroundStyle(.primary)
-                                    Text(u.userId).font(.caption).foregroundStyle(.secondary)
+                                    Text(u.displayName ?? Config.shortName(u.userId)).foregroundStyle(.primary)
+                                    Text(Config.shortName(u.userId)).font(.caption).foregroundStyle(.secondary)
                                 }
                             }
                         }
@@ -497,7 +639,7 @@ struct NewChatView: View {
                 }
                 if let error { Text(error).foregroundStyle(.red).font(.footnote) }
             }
-            .searchable(text: $term, prompt: "搜索用户")
+            .searchable(text: $term, prompt: "输入用户名搜索")
             .onChange(of: term) { t in
                 Task {
                     try? await Task.sleep(nanoseconds: 300_000_000)
@@ -505,7 +647,7 @@ struct NewChatView: View {
                     results = await model.searchUsers(t)
                 }
             }
-            .navigationTitle("发起聊天")
+            .navigationTitle("发起群聊")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
@@ -538,18 +680,34 @@ struct NewChatView: View {
 struct SettingsView: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    @State private var testing = false
+    @State private var testResult: String?
 
     var body: some View {
         NavigationStack {
             List {
                 Section("账号") {
                     LabeledContent("名称", value: model.displayName)
-                    LabeledContent("用户 ID", value: model.userId)
+                    LabeledContent("用户名", value: Config.shortName(model.userId))
                     LabeledContent("服务器", value: Config.homeserver.replacingOccurrences(of: "https://", with: ""))
                 }
                 Section("状态") {
                     LabeledContent("同步", value: model.syncState.isEmpty ? "-" : model.syncState)
+                    LabeledContent("通知权限", value: model.notificationAuth)
                     LabeledContent("推送", value: model.pushStatus.isEmpty ? "未注册" : model.pushStatus)
+                    if !model.apnsError.isEmpty {
+                        Text("苹果推送注册失败：\(model.apnsError)").font(.footnote).foregroundStyle(.red)
+                    }
+                    LabeledContent("设备令牌", value: model.pushToken.isEmpty ? "未获取" : "…" + model.pushToken.suffix(8))
+                    Button(testing ? "发送中…" : "发送测试推送") {
+                        Task {
+                            testing = true
+                            testResult = await model.sendTestPush()
+                            testing = false
+                        }
+                    }
+                    .disabled(testing)
+                    if let r = testResult { Text(r).font(.footnote).foregroundStyle(.secondary) }
                 }
                 Section {
                     Button("退出登录", role: .destructive) {
