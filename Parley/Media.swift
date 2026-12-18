@@ -156,7 +156,7 @@ final class VoiceRecorder: NSObject, ObservableObject {
         }
     }
 
-    struct Result { let url: URL; let duration: TimeInterval; let waveform: [UInt16] }
+    struct Result { let url: URL; let duration: TimeInterval; let waveform: [Float] }
 
     /// Stops recording. Returns the file when `keep` is true.
     func finish(keep: Bool) -> Result? {
@@ -168,16 +168,16 @@ final class VoiceRecorder: NSObject, ObservableObject {
         rec = nil
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         guard keep, let u = url else { return nil }
-        // Downsample to at most 64 bars, scaled to 0...1024 as Matrix expects.
+        // Downsample to at most 64 bars, values 0...1.
         let bars = 64
-        var wave: [UInt16] = []
+        var wave: [Float] = []
         if !levels.isEmpty {
             let step = max(1, Double(levels.count) / Double(bars))
             var i = 0.0
             while Int(i) < levels.count && wave.count < bars {
                 let a = Int(i), b = min(levels.count, Int(i + step))
                 let slice = levels[a..<max(b, a + 1)]
-                wave.append(UInt16((slice.reduce(0, +) / Float(slice.count)) * 1024))
+                wave.append(slice.reduce(0, +) / Float(slice.count))
                 i += step
             }
         }
