@@ -3,6 +3,11 @@ import SwiftUI
 import UIKit
 import MatrixRustSDK
 
+/// The chat currently on screen (so its own notifications can be silenced while it is open).
+enum ActiveChat {
+    nonisolated(unsafe) static var roomId: String?
+}
+
 enum ChatItemKind {
     case text(String)
     case emote(String)
@@ -84,6 +89,7 @@ final class TimelineModel: ObservableObject {
     }
 
     func start() async {
+        ActiveChat.roomId = roomId
         guard timeline == nil else { return }
         do {
             let tl = try await room.timeline()
@@ -107,6 +113,7 @@ final class TimelineModel: ObservableObject {
     }
 
     func stop() {
+        if ActiveChat.roomId == roomId { ActiveChat.roomId = nil }
         handle = nil
         timeline = nil
     }

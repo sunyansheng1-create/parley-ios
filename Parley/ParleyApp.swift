@@ -27,7 +27,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
-        [.banner, .sound, .badge]
+        // Looking at that very chat right now: no banner, no sound.
+        if let rid = notification.request.content.userInfo["room_id"] as? String,
+           rid == ActiveChat.roomId { return [] }
+        return [.banner, .sound, .badge]
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter,

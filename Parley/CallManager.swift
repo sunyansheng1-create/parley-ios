@@ -112,6 +112,7 @@ final class CallManager: ObservableObject {
     private var ringback: AVAudioPlayer?
     private var vibrateTask: Task<Void, Never>?
     private var inAppRing: AVAudioPlayer?
+    private var ringWatch: Task<Void, Never>?
     private let monitor = NWPathMonitor()
 
     private init() {}
@@ -320,7 +321,7 @@ final class CallManager: ObservableObject {
         let update = CXCallUpdate()
         update.remoteHandle = CXHandle(type: .generic, value: name)
         update.localizedCallerName = name
-        provider?.configuration = makeConfig(silent: true)
+        if phase == .idle { provider?.configuration = makeConfig(silent: true) }  // never retune a ringing call
         provider?.reportNewIncomingCall(with: uuid, update: update) { [weak self] _ in
             Task { @MainActor in
                 self?.provider?.reportCall(with: uuid, endedAt: Date(), reason: .remoteEnded)
@@ -660,9 +661,22 @@ final class CallManager: ObservableObject {
         inAppRing?.numberOfLoops = -1
         inAppRing?.volume = 1
         inAppRing?.play()
+        // CallKit can interrupt our player; keep it going until the call is answered or ends.
+        ringWatch = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self, let p = self.inAppRing else { return }
+                if !p.isPlaying {
+                    try? AVAudioSession.sharedInstance().setActive(true)
+                    p.play()
+                }
+            }
+        }
     }
 
     private func stopInAppRing() {
+        ringWatch?.cancel()
+        ringWatch = nil
         inAppRing?.stop()
         inAppRing = nil
     }

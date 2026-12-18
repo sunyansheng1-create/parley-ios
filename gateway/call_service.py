@@ -235,7 +235,11 @@ def send_voip(user_id, payload):
     if not _apns_key or not APNS_KEY_ID:
         return 0
     with _lock:
-        targets = list(devices.get(user_id, {}).items())
+        targets, seen = [], set()
+        for dev, tok in devices.get(user_id, {}).items():
+            if tok not in seen:
+                seen.add(tok)
+                targets.append((dev, tok))
     for dev, tok in targets:
         threading.Thread(target=_send_one, args=(user_id, dev, tok, payload), daemon=True).start()
     return len(targets)
@@ -696,6 +700,14 @@ def device():
     if not re.match(r"^[0-9a-f]{16,200}$", tok):
         return err(400, "bad_token")
     with _lock:
+        # One phone = one VoIP token. Re-installs / account switches leave stale (user, device)
+        # entries with the same token, which made every call ring the phone several times.
+        for u in list(devices):
+            for d in list(devices[u]):
+                if devices[u][d] == tok and (u, d) != (uid, dev):
+                    del devices[u][d]
+            if not devices[u]:
+                del devices[u]
         devices.setdefault(uid, {})[dev] = tok
         _save_devices()
     log.info("device registered %s/%s %s…", uid, dev, tok[:8])
