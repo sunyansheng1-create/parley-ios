@@ -8,6 +8,7 @@ enum ChatItemKind {
     case emote(String)
     case image(source: MediaSource, caption: String?, width: Int?, height: Int?)
     case file(source: MediaSource, name: String, size: UInt64?, mime: String?)
+    case location(String)
     case other(String)
     case undecrypted
     case system(String)
@@ -203,6 +204,7 @@ final class TimelineModel: ObservableObject {
                                        width: i.info?.width.map(Int.init), height: i.info?.height.map(Int.init))
                 case .file(let f):
                     base.kind = .file(source: f.source, name: f.filename, size: f.info?.size, mime: f.info?.mimetype)
+                case .location(let l): base.kind = .location(l.geoUri)
                 case .video(let v): base.kind = .other("[视频] \(v.filename)")
                 case .audio(let a): base.kind = .other("[语音] \(a.filename)")
                 default: base.kind = .text(m.body)
@@ -222,7 +224,7 @@ final class TimelineModel: ObservableObject {
             default: return nil
             }
         case .rtcNotification, .callInvite:
-            base.kind = .system("通话")
+            base.kind = .text("📞 语音通话")
         default:
             return nil
         }
@@ -278,6 +280,16 @@ final class TimelineModel: ObservableObject {
             try await h.join()
         } catch {
             self.error = "发送文件失败：\(error.localizedDescription)"
+        }
+    }
+
+    func sendLocation(lat: Double, lon: Double) async {
+        guard let tl = timeline else { return }
+        do {
+            try await tl.sendLocation(body: "位置 \(lat),\(lon)", geoUri: "geo:\(lat),\(lon)",
+                                      description: nil, zoomLevel: 15, assetType: .sender, repliedToEventId: nil)
+        } catch {
+            self.error = "发送位置失败：\(error.localizedDescription)"
         }
     }
 

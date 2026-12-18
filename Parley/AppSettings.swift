@@ -3,10 +3,14 @@ import AVFoundation
 import AudioToolbox
 
 enum RingtoneChoice: String, CaseIterable, Identifiable {
-    case classic, soft, digital, silent
+    case alarm, bell, siren, impact, classic, soft, digital, silent
     var id: String { rawValue }
     var title: String {
         switch self {
+        case .alarm: return "闹钟（推荐）"
+        case .bell: return "清脆铃声"
+        case .siren: return "警报"
+        case .impact: return "重击"
         case .classic: return "经典电话"
         case .soft: return "轻柔琶音"
         case .digital: return "电子滴滴"
@@ -17,12 +21,23 @@ enum RingtoneChoice: String, CaseIterable, Identifiable {
 }
 
 enum VibrationMode: String, CaseIterable, Identifiable {
-    case system, continuous, off
+    case system, continuous, strong, heartbeat, off
     var id: String { rawValue }
+    /// Gaps (seconds) between vibration pulses; the pattern repeats until the call is answered.
+    var pattern: [Double] {
+        switch self {
+        case .continuous: return [1.2]
+        case .strong: return [0.45, 0.45, 1.3]       // three hard pulses, short pause
+        case .heartbeat: return [0.3, 1.1]           // thump-thump ... thump-thump
+        default: return []
+        }
+    }
     var title: String {
         switch self {
         case .system: return "系统默认"
         case .continuous: return "持续震动"
+        case .strong: return "强力连震"
+        case .heartbeat: return "心跳"
         case .off: return "不额外震动"
         }
     }
@@ -54,7 +69,7 @@ final class AppSettings: ObservableObject {
     private let d = UserDefaults.standard
     private let g = Config.sharedDefaults
 
-    @Published var ringtone: RingtoneChoice { didSet { d.set(ringtone.rawValue, forKey: "ringtone") } }
+    @Published var ringtone: RingtoneChoice { didSet { d.set(ringtone.rawValue, forKey: "ringtone.v2") } }
     @Published var vibration: VibrationMode { didSet { d.set(vibration.rawValue, forKey: "vibration") } }
     @Published var lowDataCalls: Bool { didSet { d.set(lowDataCalls, forKey: "lowDataCalls") } }
     @Published var theme: ThemeChoice { didSet { d.set(theme.rawValue, forKey: "theme") } }
@@ -66,7 +81,7 @@ final class AppSettings: ObservableObject {
     private init() {
         let d = UserDefaults.standard
         let g = Config.sharedDefaults
-        ringtone = RingtoneChoice(rawValue: d.string(forKey: "ringtone") ?? "") ?? .classic
+        ringtone = RingtoneChoice(rawValue: d.string(forKey: "ringtone.v2") ?? "") ?? .alarm
         vibration = VibrationMode(rawValue: d.string(forKey: "vibration") ?? "") ?? .continuous
         lowDataCalls = d.bool(forKey: "lowDataCalls")
         theme = ThemeChoice(rawValue: d.string(forKey: "theme") ?? "") ?? .system
@@ -89,5 +104,6 @@ final class AppSettings: ObservableObject {
         try? AVAudioSession.sharedInstance().setActive(true)
         player = try? AVAudioPlayer(contentsOf: url)
         player?.play()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in self?.player?.stop() }
     }
 }

@@ -521,6 +521,35 @@ def _safe(fn, *a):
         log.warning("%s failed: %s", fn.__name__, e)
 
 
+# ---------------------------------------------------------------- call records in the chat
+def _post_record(c):
+    """Leave a one-line call record in the DM, sent as the caller (so it shows on the caller's side)."""
+    reason = c["reason"]
+    dur = 0
+    if c.get("connected_at"):
+        dur = max(0, int((c.get("ended") or time.time()) - c["connected_at"]))
+    if dur > 0 or (c.get("connected_at") and reason in ("hangup", "lost")):
+        text = "📞 语音通话 · 通话时长 %02d:%02d" % (dur // 60, dur % 60)
+        if reason == "lost":
+            text += "（网络中断）"
+    else:
+        text = {"declined": "已拒绝", "cancelled": "已取消", "missed": "未接听", "busy": "对方忙线",
+                "lost": "未接通"}.get(reason, "未接通")
+        text = "📞 语音通话 · " + text
+    uid = c["caller_id"]
+    room = c.get("room_hint") or c.get("room_id")
+    if not room:
+        room, enc = find_dm(uid, c["callee_id"])
+        if enc:
+            return
+    elif room_encrypted(room, uid):
+        return
+    if not room:
+        return
+    send_event(room, uid, "m.room.message", {"msgtype": "m.notice", "body": text,
+                                            "app.parley.call": {"reason": reason, "duration": dur}})
+
+
 # ---------------------------------------------------------------- call logic
 def _side(uid, name=None):
     return {"user": uid, "name": name, "last_seen": None, "app_state": "active", "net": "good"}
@@ -535,7 +564,12 @@ def _end(c, reason, push_cancel=False):
     c["ended"] = time.time()
     log.info("call %s ended: %s", c["id"][:8], reason)
     if push_cancel:
-        send_voip(c["callee_id"], {"type": "cancel", "call_id": c["id"]})
+        # A live callee app notices the end through its 2 s ping; only wake a suspended one.
+        ls = c["callee"]["last_seen"]
+        if ls is None or time.time() - ls > 5:
+            send_voip(c["callee_id"], {"type": "cancel", "call_id": c["id"]})
+    if not (c.get("bridge") and c.get("element_side") == "caller"):
+        threading.Thread(target=_safe, args=(_post_record, dict(c)), daemon=True).start()
     if c.get("bridge") and c.get("joined"):
         joined, c["joined"] = list(c["joined"]), []
         threading.Thread(target=_bridge_cleanup, args=(c["room_id"], joined), daemon=True).start()
@@ -689,10 +723,11 @@ def invite():
             log.info("invite %s -> %s busy", uid, callee)
             return err(409, "busy")
     name = display_name(uid)
+    hint = str(body().get("room_id", "")).strip()
     with _lock:
         native = bool(devices.get(callee))
     if not native:
-        return _invite_element(uid, dev, callee, name, str(body().get("room_id", "")).strip())
+        return _invite_element(uid, dev, callee, name, hint)
     with _lock:
         if _in_call(uid) or _in_call(callee):  # re-check after the slow network call
             return err(409, "busy")
@@ -701,6 +736,7 @@ def invite():
              "state": "ringing", "reason": None, "created": time.time(), "connected_at": None,
              "ended": None, "caller": _side(uid, name), "callee": _side(callee)}
         c["caller"]["device"] = dev
+        c["room_hint"] = hint
         calls[cid] = c
         n = send_voip(callee, {"type": "incoming", "call_id": cid, "caller_id": uid,
                                "caller_name": name})
@@ -710,7 +746,7 @@ def invite():
                     "push": "sent" if n else "none"})
 
 
-def _invite_element(uid, dev, callee, name, room_id):
+def _invite_element(uid, dev, callee, name, room_id):  # noqa
     """Callee has no Parley VoIP device: ring them through Element Call (MatrixRTC)."""
     try:
         if room_id:

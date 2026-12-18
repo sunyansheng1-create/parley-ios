@@ -3,6 +3,7 @@ import PhotosUI
 import QuickLook
 import UniformTypeIdentifiers
 import MatrixRustSDK
+import CoreLocation
 
 // MARK: - Chat screen
 
@@ -13,6 +14,9 @@ struct ChatContent: View {
     @State private var text = ""
     @State private var showFileImporter = false
     @State private var showEmoji = false
+    @State private var showPlus = false
+    @State private var showCamera = false
+    @StateObject private var locator = OneShotLocation()
     @State private var photoItem: PhotosPickerItem?
     @FocusState private var focused: Bool
 
@@ -40,7 +44,7 @@ struct ChatContent: View {
                     if let id { withAnimation { proxy.scrollTo(id, anchor: .bottom) } }
                 }
                 .scrollDismissesKeyboard(.interactively)
-                .onTapGesture { focused = false; showEmoji = false }
+                .onTapGesture { focused = false; showEmoji = false; showPlus = false }
             }
             if tl.sending > 0 || tl.downloading {
                 HStack(spacing: 8) {
@@ -56,6 +60,9 @@ struct ChatContent: View {
                 banner(icon: "pencil", title: "编辑消息", sub: previewText(e)) { tl.editing = nil; text = "" }
             }
             composer
+            if showPlus {
+                plusPanel.transition(.move(edge: .bottom))
+            }
             if showEmoji {
                 EmojiPanel(onPick: { text += $0 }, onDelete: { if !text.isEmpty { text.removeLast() } })
                     .transition(.move(edge: .bottom))
@@ -74,7 +81,15 @@ struct ChatContent: View {
         }
         .task { await tl.start() }
         .onDisappear { tl.stop() }
-        .onChange(of: focused) { f in if f { showEmoji = false } }
+        .onChange(of: focused) { f in if f { showEmoji = false; showPlus = false } }
+        .fullScreenCover(isPresented: $showCamera) {
+            CameraPicker { img in
+                if let data = img.jpegData(compressionQuality: 0.85) {
+                    Task { await tl.sendImageData(data, filename: "IMG_\(Int(Date().timeIntervalSince1970)).jpg", mime: "image/jpeg") }
+                }
+            }
+            .ignoresSafeArea()
+        }
         .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { res in
             if case .success(let urls) = res {
                 Task { for u in urls { await tl.sendFile(url: u) } }
@@ -82,6 +97,7 @@ struct ChatContent: View {
         }
         .onChange(of: photoItem) { item in
             guard let item else { return }
+            showPlus = false
             Task {
                 if let data = try? await item.loadTransferable(type: Data.self) {
                     let type = item.supportedContentTypes.first
@@ -100,13 +116,13 @@ struct ChatContent: View {
 
     private var composer: some View {
         HStack(alignment: .bottom, spacing: 6) {
-            Menu {
-                Button { showFileImporter = true } label: { Label("文件", systemImage: "doc") }
+            Button {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    showPlus.toggle()
+                    if showPlus { focused = false; showEmoji = false }
+                }
             } label: {
-                Image(systemName: "paperclip").font(.title3).padding(8)
-            }
-            PhotosPicker(selection: $photoItem, matching: .images) {
-                Image(systemName: "photo").font(.title3).padding(8)
+                Image(systemName: showPlus ? "xmark.circle" : "plus.circle").font(.title2).padding(6)
             }
             TextField("消息", text: $text, axis: .vertical)
                 .lineLimit(1...5)
@@ -116,7 +132,7 @@ struct ChatContent: View {
             Button {
                 withAnimation(.easeOut(duration: 0.2)) {
                     showEmoji.toggle()
-                    if showEmoji { focused = false }
+                    if showEmoji { focused = false; showPlus = false }
                 }
             } label: {
                 Image(systemName: showEmoji ? "keyboard" : "face.smiling").font(.title3).padding(8)
@@ -131,6 +147,42 @@ struct ChatContent: View {
             .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .padding(.horizontal, 8).padding(.vertical, 6)
+    }
+
+    private var plusPanel: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: 18) {
+            PhotosPicker(selection: $photoItem, matching: .images) {
+                PlusCell(icon: "photo.on.rectangle", title: "相册", color: .blue)
+            }
+            Button {
+                showPlus = false
+                if UIImagePickerController.isSourceTypeAvailable(.camera) { showCamera = true }
+                else { tl.error = "此设备没有可用的相机" }
+            } label: { PlusCell(icon: "camera.fill", title: "拍照", color: .green) }
+            Button { showPlus = false; showFileImporter = true } label: {
+                PlusCell(icon: "doc.fill", title: "文件", color: .orange)
+            }
+            Button {
+                showPlus = false
+                Task {
+                    if let l = await locator.request() {
+                        await tl.sendLocation(lat: l.coordinate.latitude, lon: l.coordinate.longitude)
+                    } else {
+                        tl.error = "无法获取位置。请到 设置 → Parley → 位置 中允许。"
+                    }
+                }
+            } label: { PlusCell(icon: "location.fill", title: "位置", color: .red) }
+            if tl.isDirect, let peer = tl.peerUserId {
+                Button {
+                    showPlus = false
+                    Task { await call.startCall(to: peer, name: tl.peerName, roomId: tl.roomId) }
+                } label: { PlusCell(icon: "phone.fill", title: "语音通话", color: .teal) }
+            }
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 16).padding(.vertical, 18)
+        .frame(maxWidth: .infinity)
+        .background(Color(.secondarySystemBackground))
     }
 
     private func banner(icon: String, title: String, sub: String, close: @escaping () -> Void) -> some View {
@@ -151,6 +203,7 @@ struct ChatContent: View {
         switch i.kind {
         case .text(let t), .emote(let t), .other(let t), .system(let t): return t
         case .image: return "[图片]"
+        case .location: return "[位置]"
         case .file(_, let name, _, _): return "[文件] \(name)"
         default: return ""
         }
@@ -286,6 +339,17 @@ struct ItemView: View {
                     }
                 if let cap, !cap.isEmpty { Text(cap).font(.system(size: size)) }
             }
+        case .location(let geo):
+            Button { Self.openMap(geo) } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "mappin.circle.fill").font(.title)
+                    VStack(alignment: .leading) {
+                        Text("位置")
+                        Text("点击在地图中打开").font(.caption)
+                    }
+                }
+                .foregroundStyle(item.isOwn ? Color.white : Color.primary)
+            }
         case .file(let src, let name, let fsize, let mime):
             Button {
                 Task { await tl.openFile(source: src, name: name, mime: mime) }
@@ -301,6 +365,95 @@ struct ItemView: View {
             }
         default: EmptyView()
         }
+    }
+}
+
+extension ItemView {
+    static func openMap(_ geo: String) {
+        // geo:lat,lon[;u=...]
+        let raw = geo.replacingOccurrences(of: "geo:", with: "").split(separator: ";").first.map(String.init) ?? ""
+        if let url = URL(string: "https://maps.apple.com/?ll=\(raw)&q=%E4%BD%8D%E7%BD%AE") {
+            UIApplication.shared.open(url)
+        }
+    }
+}
+
+// MARK: - "+" panel helpers
+
+struct PlusCell: View {
+    let icon: String
+    let title: String
+    let color: Color
+    var body: some View {
+        VStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.system(size: 24))
+                .foregroundStyle(color)
+                .frame(width: 56, height: 56)
+                .background(color.opacity(0.15), in: RoundedRectangle(cornerRadius: 14))
+            Text(title).font(.caption).foregroundStyle(.primary)
+        }
+    }
+}
+
+struct CameraPicker: UIViewControllerRepresentable {
+    var onImage: (UIImage) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let p = UIImagePickerController()
+        p.sourceType = .camera
+        p.delegate = context.coordinator
+        return p
+    }
+    func updateUIViewController(_ vc: UIImagePickerController, context: Context) {}
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        let parent: CameraPicker
+        init(_ p: CameraPicker) { parent = p }
+        func imagePickerController(_ picker: UIImagePickerController,
+                                   didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            if let img = info[.originalImage] as? UIImage { parent.onImage(img) }
+            parent.dismiss()
+        }
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { parent.dismiss() }
+    }
+}
+
+@MainActor
+final class OneShotLocation: NSObject, ObservableObject, CLLocationManagerDelegate {
+    private let mgr = CLLocationManager()
+    private var cont: CheckedContinuation<CLLocation?, Never>?
+
+    func request() async -> CLLocation? {
+        mgr.delegate = self
+        return await withCheckedContinuation { c in
+            cont = c
+            switch mgr.authorizationStatus {
+            case .notDetermined: mgr.requestWhenInUseAuthorization()
+            case .authorizedWhenInUse, .authorizedAlways: mgr.requestLocation()
+            default: finish(nil)
+            }
+        }
+    }
+    private func finish(_ l: CLLocation?) { cont?.resume(returning: l); cont = nil }
+
+    nonisolated func locationManagerDidChangeAuthorization(_ m: CLLocationManager) {
+        Task { @MainActor in
+            guard self.cont != nil else { return }
+            switch m.authorizationStatus {
+            case .authorizedWhenInUse, .authorizedAlways: m.requestLocation()
+            case .notDetermined: break
+            default: self.finish(nil)
+            }
+        }
+    }
+    nonisolated func locationManager(_ m: CLLocationManager, didUpdateLocations l: [CLLocation]) {
+        Task { @MainActor in self.finish(l.last) }
+    }
+    nonisolated func locationManager(_ m: CLLocationManager, didFailWithError e: Error) {
+        Task { @MainActor in self.finish(nil) }
     }
 }
 

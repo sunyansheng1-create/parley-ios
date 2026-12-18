@@ -110,7 +110,8 @@ final class CallManager: ObservableObject {
     private var pingTask: Task<Void, Never>?
     private var tickTask: Task<Void, Never>?
     private var ringback: AVAudioPlayer?
-    private var vibrateTimer: Timer?
+    private var vibrateTask: Task<Void, Never>?
+    private var inAppRing: AVAudioPlayer?
     private let monitor = NWPathMonitor()
 
     private init() {}
@@ -181,14 +182,14 @@ final class CallManager: ObservableObject {
                    completion: {})
     }
 
-    private func makeConfig() -> CXProviderConfiguration {
+    private func makeConfig(silent: Bool = false) -> CXProviderConfiguration {
         let c = CXProviderConfiguration()
         c.supportsVideo = false
         c.maximumCallGroups = 1
         c.maximumCallsPerCallGroup = 1
         c.supportedHandleTypes = [.generic]
-        c.includesCallsInRecents = true
-        c.ringtoneSound = AppSettings.shared.ringtone.fileName
+        c.includesCallsInRecents = false   // cancel/busy pushes show a throw-away call; keep Recents clean
+        c.ringtoneSound = silent ? RingtoneChoice.silent.fileName : AppSettings.shared.ringtone.fileName
         return c
     }
 
@@ -269,25 +270,28 @@ final class CallManager: ObservableObject {
         let callerId = payload["caller_id"] as? String ?? ""
         let name = (payload["caller_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? Config.shortName(callerId)
 
+        // iOS requires EVERY VoIP push to be answered with a reported incoming call; skipping one
+        // (even a cancel) gets the app throttled and later calls stop ringing. So cancel / busy /
+        // duplicate pushes all report a throw-away call that is ended at once.
         if type == "cancel" {
             if callId == id, phase != .idle {
                 provider?.reportCall(with: uuid, endedAt: Date(), reason: .remoteEnded)
                 teardown(message: "对方已取消")
-                completion()
-            } else {
-                // iOS insists every VoIP push shows a call; show it and drop it right away.
-                flashCall(uuid: uuid, name: name, completion: completion)
             }
+            flashCall(uuid: UUID(), name: name, completion: completion)
             return
         }
         if phase != .idle {
-            if callId == id { completion(); return }
-            // Already talking to someone else: the server reports "busy"; satisfy PushKit anyway.
-            flashCall(uuid: uuid, name: name, completion: completion)
-            Task { _ = try? await CallAPI.send("/\(id)/decline", timeout: 5) }
+            if callId != id {
+                // Already talking to someone else: tell the server we are busy.
+                Task { _ = try? await CallAPI.send("/\(id)/decline", timeout: 5) }
+            }
+            flashCall(uuid: UUID(), name: name, completion: completion)
             return
         }
-        provider?.configuration = makeConfig()
+        // App on screen: ring ourselves (loud, ignores the silent switch) and keep CallKit quiet.
+        let foreground = UIApplication.shared.applicationState == .active
+        provider?.configuration = makeConfig(silent: foreground)
         let update = CXCallUpdate()
         update.remoteHandle = CXHandle(type: .generic, value: callerId.isEmpty ? name : callerId)
         update.localizedCallerName = name
@@ -302,6 +306,7 @@ final class CallManager: ObservableObject {
                 if error == nil {
                     self.begin(id: id, outgoing: false, peerId: callerId, name: name)
                     self.startVibration()
+                    if foreground { self.startInAppRing() }
                 } else {
                     // Do-not-disturb etc: tell the caller we are not taking it.
                     _ = try? await CallAPI.send("/\(id)/decline", timeout: 5)
@@ -315,9 +320,10 @@ final class CallManager: ObservableObject {
         let update = CXCallUpdate()
         update.remoteHandle = CXHandle(type: .generic, value: name)
         update.localizedCallerName = name
+        provider?.configuration = makeConfig(silent: true)
         provider?.reportNewIncomingCall(with: uuid, update: update) { [weak self] _ in
             Task { @MainActor in
-                self?.provider?.reportCall(with: uuid, endedAt: Date(), reason: .unanswered)
+                self?.provider?.reportCall(with: uuid, endedAt: Date(), reason: .remoteEnded)
                 completion()
             }
         }
@@ -344,6 +350,7 @@ final class CallManager: ObservableObject {
     private func performAnswerDirect() {
         guard phase == .incoming else { return }
         stopVibration()
+        stopInAppRing()
         isOutgoing = false
         answering = true
         Task { await accept() }
@@ -367,6 +374,7 @@ final class CallManager: ObservableObject {
 
     func audioDidActivate() {
         audioActive = true
+        stopInAppRing()
         let s = AVAudioSession.sharedInstance()
         try? s.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP])
         try? s.overrideOutputAudioPort(speaker ? .speaker : .none)
@@ -572,6 +580,7 @@ final class CallManager: ObservableObject {
         tickTask?.cancel(); tickTask = nil
         stopRingback()
         stopVibration()
+        stopInAppRing()
         let r = room
         room = nil
         joining = false
@@ -618,18 +627,44 @@ final class CallManager: ObservableObject {
         ringback = nil
     }
 
+    /// Own vibration pattern for as long as the call rings (CallKit itself vibrates too when the
+    /// phone is locked; this covers the on-screen case and the stronger patterns).
     private func startVibration() {
         stopVibration()
-        guard AppSettings.shared.vibration == .continuous else { return }
-        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
-        vibrateTimer = Timer.scheduledTimer(withTimeInterval: 1.4, repeats: true) { _ in
-            AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+        let pat = AppSettings.shared.vibration.pattern
+        guard !pat.isEmpty else { return }
+        vibrateTask = Task { @MainActor in
+            var i = 0
+            while !Task.isCancelled {
+                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+                try? await Task.sleep(nanoseconds: UInt64(pat[i % pat.count] * 1_000_000_000))
+                i += 1
+            }
         }
     }
 
     private func stopVibration() {
-        vibrateTimer?.invalidate()
-        vibrateTimer = nil
+        vibrateTask?.cancel()
+        vibrateTask = nil
+    }
+
+    private func startInAppRing() {
+        stopInAppRing()
+        let tone = AppSettings.shared.ringtone
+        guard tone != .silent,
+              let url = Bundle.main.url(forResource: "ring_\(tone.rawValue)", withExtension: "wav") else { return }
+        let s = AVAudioSession.sharedInstance()
+        try? s.setCategory(.playback, mode: .default, options: [.duckOthers])
+        try? s.setActive(true)
+        inAppRing = try? AVAudioPlayer(contentsOf: url)
+        inAppRing?.numberOfLoops = -1
+        inAppRing?.volume = 1
+        inAppRing?.play()
+    }
+
+    private func stopInAppRing() {
+        inAppRing?.stop()
+        inAppRing = nil
     }
 
     // MARK: - Helpers
