@@ -19,8 +19,16 @@ struct ChatContent: View {
     @StateObject private var locator = OneShotLocation()
     @State private var photoItem: PhotosPickerItem?
     @FocusState private var focused: Bool
+    @State private var voiceMode = false
+    @State private var micAllowed = false
+    @State private var holding = false
+    @State private var showGroupInfo = false
+    @StateObject private var recorder = VoiceRecorder()
+    @ObservedObject private var voicePlayer = VoicePlayer.shared
+    let room: Room
 
     init(room: Room, client: Client) {
+        self.room = room
         _tl = StateObject(wrappedValue: TimelineModel(room: room, client: client))
     }
 
@@ -76,11 +84,20 @@ struct ChatContent: View {
                     Button {
                         Task { await call.startCall(to: peer, name: tl.peerName, roomId: tl.roomId) }
                     } label: { Image(systemName: "phone") }
+                } else if !tl.isDirect {
+                    Button { showGroupInfo = true } label: { Image(systemName: "person.crop.circle.badge.plus") }
                 }
             }
         }
+        .sheet(isPresented: $showGroupInfo) { GroupInfoView(room: room, title: tl.title) }
+        .overlay { if recorder.isRecording { recordingHUD } }
         .task { await tl.start() }
-        .onDisappear { tl.stop() }
+        .onAppear { ActiveChat.roomId = tl.roomId }
+        .onDisappear {
+            tl.stop()
+            VoicePlayer.shared.stop()
+            _ = recorder.finish(keep: false)
+        }
         .onChange(of: focused) { f in if f { showEmoji = false; showPlus = false } }
         .fullScreenCover(isPresented: $showCamera) {
             CameraPicker { img in
@@ -124,29 +141,104 @@ struct ChatContent: View {
             } label: {
                 Image(systemName: showPlus ? "xmark.circle" : "plus.circle").font(.title2).padding(6)
             }
-            TextField("消息", text: $text, axis: .vertical)
-                .lineLimit(1...5)
-                .focused($focused)
-                .padding(8)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 16))
             Button {
-                withAnimation(.easeOut(duration: 0.2)) {
-                    showEmoji.toggle()
-                    if showEmoji { focused = false; showPlus = false }
+                voiceMode.toggle()
+                if voiceMode {
+                    focused = false; showEmoji = false; showPlus = false
+                    Task { micAllowed = await VoiceRecorder.requestPermission() }
+                } else {
+                    focused = true
                 }
             } label: {
-                Image(systemName: showEmoji ? "keyboard" : "face.smiling").font(.title3).padding(8)
+                Image(systemName: voiceMode ? "keyboard" : "mic.circle").font(.title2).padding(.vertical, 6)
             }
-            Button {
-                let t = text; text = ""
-                Task { await tl.send(text: t) }
-            } label: {
-                Image(systemName: tl.editing == nil ? "arrow.up.circle.fill" : "checkmark.circle.fill")
-                    .font(.system(size: 30))
+            if voiceMode {
+                holdToTalk
+            } else {
+                TextField("消息", text: $text, axis: .vertical)
+                    .lineLimit(1...5)
+                    .focused($focused)
+                    .padding(8)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 16))
+                Button {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        showEmoji.toggle()
+                        if showEmoji { focused = false; showPlus = false }
+                    }
+                } label: {
+                    Image(systemName: showEmoji ? "keyboard" : "face.smiling").font(.title3).padding(8)
+                }
+                Button {
+                    let t = text; text = ""
+                    Task { await tl.send(text: t) }
+                } label: {
+                    Image(systemName: tl.editing == nil ? "arrow.up.circle.fill" : "checkmark.circle.fill")
+                        .font(.system(size: 30))
+                }
+                .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .padding(.horizontal, 8).padding(.vertical, 6)
+    }
+
+    private var holdToTalk: some View {
+        Text(!holding ? "按住 说话" : (recorder.willCancel ? "松开手指，取消发送" : "松开 发送"))
+            .font(.body.weight(.medium))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .background(holding ? (recorder.willCancel ? Color.red.opacity(0.35) : Color.accentColor.opacity(0.35))
+                                : Color(.quaternarySystemFill),
+                        in: RoundedRectangle(cornerRadius: 16))
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { v in
+                        if !holding {
+                            guard !recorder.isRecording else { return }
+                            if call.phase != .idle { tl.error = "通话中无法录音"; return }
+                            guard micAllowed || VoiceRecorder.hasPermission else {
+                                tl.error = "需要麦克风权限：请到 设置 → Parley → 麦克风 中允许。"
+                                Task { micAllowed = await VoiceRecorder.requestPermission() }
+                                return
+                            }
+                            recorder.onLimit = { finishVoice(cancel: false) }
+                            if recorder.start() { holding = true } else { tl.error = "无法开始录音" }
+                        }
+                        if holding { recorder.willCancel = v.translation.height < -80 }
+                    }
+                    .onEnded { v in
+                        guard holding else { return }
+                        finishVoice(cancel: v.translation.height < -80)
+                    }
+            )
+    }
+
+    private func finishVoice(cancel: Bool) {
+        holding = false
+        guard recorder.isRecording else { return }
+        let dur = recorder.elapsed
+        let res = recorder.finish(keep: !cancel)
+        if cancel { return }
+        guard let res, dur >= 1 else { tl.error = "说话时间太短"; return }
+        Task { await tl.sendVoice(res) }
+    }
+
+    private var recordingHUD: some View {
+        VStack(spacing: 10) {
+            Image(systemName: recorder.willCancel ? "arrow.uturn.backward.circle.fill" : "waveform")
+                .font(.system(size: 44))
+                .symbolEffect(.variableColor.iterative, isActive: !recorder.willCancel)
+            Text(String(format: "%d:%02d", Int(recorder.elapsed) / 60, Int(recorder.elapsed) % 60))
+                .font(.title3.monospacedDigit())
+            Text(recorder.willCancel ? "松开手指，取消发送" : "手指上滑，取消发送")
+                .font(.footnote)
+        }
+        .foregroundStyle(.white)
+        .padding(26)
+        .background(recorder.willCancel ? Color.red.opacity(0.85) : Color.black.opacity(0.75),
+                    in: RoundedRectangle(cornerRadius: 18))
+        .transition(.opacity)
+        .allowsHitTesting(false)
     }
 
     private var plusPanel: some View {
@@ -203,6 +295,7 @@ struct ChatContent: View {
         switch i.kind {
         case .text(let t), .emote(let t), .other(let t), .system(let t): return t
         case .image: return "[图片]"
+        case .voice: return "[语音]"
         case .location: return "[位置]"
         case .file(_, let name, _, _): return "[文件] \(name)"
         default: return ""
@@ -227,6 +320,8 @@ struct ItemView: View {
     var onReply: (ChatItem) -> Void
     var onEdit: (ChatItem) -> Void
     @ObservedObject private var settings = AppSettings.shared
+    @ObservedObject private var voice = VoicePlayer.shared
+    @Environment(\.openURL) private var openURL
 
     private static let quick = ["👍", "❤️", "😂", "😮", "😢", "🙏"]
 
@@ -312,8 +407,30 @@ struct ItemView: View {
         }
         if case .text(let t) = item.kind {
             Button { UIPasteboard.general.string = t } label: { Label("复制", systemImage: "doc.on.doc") }
+            ForEach(Array(Linkify.urls(in: t).prefix(3)), id: \.absoluteString) { u in
+                Button { openURL(u) } label: { Label("在浏览器打开 \(u.host ?? u.absoluteString)", systemImage: "safari") }
+            }
+            Button { ShareHelper.present([t]) } label: { Label("分享", systemImage: "square.and.arrow.up") }
             if item.isOwn && item.canEdit {
                 Button { onEdit(item) } label: { Label("编辑", systemImage: "pencil") }
+            }
+        }
+        if case .image(let src, let cap, _, _) = item.kind {
+            Button { Task { await tl.saveImageToPhotos(source: src, name: cap ?? "image.jpg") } } label: {
+                Label("保存到相册", systemImage: "square.and.arrow.down")
+            }
+            Button { Task { await tl.share(source: src, name: "image.jpg", mime: "image/jpeg") } } label: {
+                Label("分享 / 存储到文件", systemImage: "square.and.arrow.up")
+            }
+        }
+        if case .file(let src, let name, _, let mime) = item.kind {
+            Button { Task { await tl.share(source: src, name: name, mime: mime) } } label: {
+                Label("分享 / 存储到文件", systemImage: "square.and.arrow.up")
+            }
+        }
+        if case .voice(let src, _, let name, let mime) = item.kind {
+            Button { Task { await tl.share(source: src, name: name, mime: mime) } } label: {
+                Label("分享 / 存储到文件", systemImage: "square.and.arrow.up")
             }
         }
         if item.isOwn {
@@ -326,7 +443,26 @@ struct ItemView: View {
     @ViewBuilder private var content: some View {
         let size = settings.chatFontSize
         switch item.kind {
-        case .text(let t): Text(t).font(.system(size: size)).textSelection(.enabled)
+        case .text(let t):
+            Text(Linkify.attributed(t, own: item.isOwn)).font(.system(size: size)).textSelection(.enabled)
+        case .voice(let src, let dur, let name, let mime):
+            let playing = voice.playingId == item.id
+            Button {
+                Task { await tl.playVoice(id: item.id, source: src, name: name, mime: mime) }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: playing ? "pause.circle.fill" : "play.circle.fill").font(.title)
+                    HStack(spacing: 2) {
+                        ForEach(0..<14, id: \.self) { i in
+                            Capsule().frame(width: 3, height: CGFloat(8 + (i * 7) % 14))
+                                .opacity(playing ? 1 : 0.6)
+                        }
+                    }
+                    if let dur { Text(String(format: "%d:%02d", Int(dur) / 60, Int(dur) % 60)).font(.caption.monospacedDigit()) }
+                }
+                .foregroundStyle(item.isOwn ? Color.white : Color.primary)
+                .frame(minWidth: 140, alignment: .leading)
+            }
         case .emote(let t): Text("* \(item.senderName) \(t)").font(.system(size: size)).italic()
         case .other(let t): Text(t).font(.system(size: size))
         case .image(let src, let cap, let w, let h):

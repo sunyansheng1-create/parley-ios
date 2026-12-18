@@ -58,7 +58,7 @@ struct ParleyApp: App {
             RootView()
                 .environmentObject(model)
                 .environmentObject(call)
-                .preferredColorScheme(settings.theme.scheme)
+                .preferredColorScheme(settings.scheme)
                 .task {
                     delegate.onToken = { hex in
                         Task { @MainActor in model.setPushToken(hex) }
@@ -71,6 +71,7 @@ struct ParleyApp: App {
                 .onChange(of: scenePhase) { phase in
                     Task {
                         if phase == .active {
+                            settings.refreshNight()
                             await model.resumeSync()
                             call.appBecameActive()
                             if model.phase == .loggedIn { await model.refreshPushRegistration(requestIfNeeded: true) }

@@ -14,6 +14,7 @@ enum ChatItemKind {
     case image(source: MediaSource, caption: String?, width: Int?, height: Int?)
     case file(source: MediaSource, name: String, size: UInt64?, mime: String?)
     case location(String)
+    case voice(source: MediaSource, duration: TimeInterval?, name: String, mime: String?)
     case other(String)
     case undecrypted
     case system(String)
@@ -89,7 +90,6 @@ final class TimelineModel: ObservableObject {
     }
 
     func start() async {
-        ActiveChat.roomId = roomId
         guard timeline == nil else { return }
         do {
             let tl = try await room.timeline()
@@ -113,7 +113,6 @@ final class TimelineModel: ObservableObject {
     }
 
     func stop() {
-        if ActiveChat.roomId == roomId { ActiveChat.roomId = nil }
         handle = nil
         timeline = nil
     }
@@ -213,7 +212,8 @@ final class TimelineModel: ObservableObject {
                     base.kind = .file(source: f.source, name: f.filename, size: f.info?.size, mime: f.info?.mimetype)
                 case .location(let l): base.kind = .location(l.geoUri)
                 case .video(let v): base.kind = .other("[视频] \(v.filename)")
-                case .audio(let a): base.kind = .other("[语音] \(a.filename)")
+                case .audio(let a):
+                    base.kind = .voice(source: a.source, duration: a.info?.duration, name: a.filename, mime: a.info?.mimetype)
                 default: base.kind = .text(m.body)
                 }
             case .redacted: base.kind = .system("消息已撤回")
@@ -300,10 +300,18 @@ final class TimelineModel: ObservableObject {
         }
     }
 
-    func sendImageData(_ data: Data, filename: String, mime: String) async {
+    func sendImageData(_ original: Data, filename origName: String, mime origMime: String) async {
         guard let tl = timeline else { return }
         sending += 1
         defer { sending -= 1 }
+        // Shrink big photos (long edge 1600 px, JPEG 72%) so they upload in a second or two.
+        var data = original, filename = origName, mime = origMime
+        if let small = await Task.detached(priority: .userInitiated, operation: { ImageCompressor.compress(original) }).value,
+           small.count < original.count || origMime != "image/jpeg" {
+            data = small
+            mime = "image/jpeg"
+            filename = (origName as NSString).deletingPathExtension + ".jpg"
+        }
         do {
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -321,6 +329,24 @@ final class TimelineModel: ObservableObject {
             try await h.join()
         } catch {
             self.error = "发送图片失败：\(error.localizedDescription)"
+        }
+    }
+
+    func sendVoice(_ v: VoiceRecorder.Result) async {
+        guard let tl = timeline else { return }
+        sending += 1
+        defer { sending -= 1 }
+        do {
+            let size = (try? FileManager.default.attributesOfItem(atPath: v.url.path)[.size] as? UInt64) ?? nil
+            let params = UploadParameters(source: .file(filename: v.url.path),
+                                          caption: nil, formattedCaption: nil, mentions: nil,
+                                          inReplyTo: nil, extraContentJson: nil)
+            let h = try tl.sendVoiceMessage(params: params,
+                                            audioInfo: AudioInfo(duration: v.duration, size: size, mimetype: "audio/mp4"),
+                                            waveform: v.waveform)
+            try await h.join()
+        } catch {
+            self.error = "发送语音失败：\(error.localizedDescription)"
         }
     }
 
@@ -375,6 +401,53 @@ final class TimelineModel: ObservableObject {
                                                   useCache: true, tempDir: nil, progressWatcher: nil)
             fileHandle = h
             previewURL = URL(fileURLWithPath: try h.path())
+        } catch {
+            self.error = "下载失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// Download (or fetch from cache) and return the local file plus its handle.
+    func mediaFile(source: MediaSource, name: String, mime: String?) async throws -> (URL, MediaFileHandle) {
+        let h = try await client.getMediaFile(mediaSource: source, filename: name,
+                                              mimeType: mime ?? "application/octet-stream",
+                                              useCache: true, tempDir: nil, progressWatcher: nil)
+        return (URL(fileURLWithPath: try h.path()), h)
+    }
+
+    /// Open the iOS share sheet (which also offers "Save Image", "Save to Files", AirDrop, ...).
+    func share(source: MediaSource, name: String, mime: String?) async {
+        downloading = true
+        defer { downloading = false }
+        do {
+            let (url, h) = try await mediaFile(source: source, name: name, mime: mime)
+            fileHandle = h
+            ShareHelper.present([url])
+        } catch {
+            self.error = "下载失败：\(error.localizedDescription)"
+        }
+    }
+
+    func saveImageToPhotos(source: MediaSource, name: String) async {
+        downloading = true
+        defer { downloading = false }
+        do {
+            let (url, h) = try await mediaFile(source: source, name: name, mime: "image/jpeg")
+            fileHandle = h
+            self.error = await ShareHelper.saveToPhotos(fileURL: url) ? "已保存到相册" : "保存失败：请在 设置 → Parley → 照片 中允许添加照片"
+        } catch {
+            self.error = "下载失败：\(error.localizedDescription)"
+        }
+    }
+
+    func playVoice(id: String, source: MediaSource, name: String, mime: String?) async {
+        if VoicePlayer.shared.playingId == id { VoicePlayer.shared.stop(); return }
+        downloading = true
+        defer { downloading = false }
+        do {
+            var fname = name
+            if (fname as NSString).pathExtension.isEmpty { fname += ".m4a" }
+            let (url, h) = try await mediaFile(source: source, name: fname, mime: mime)
+            if let msg = VoicePlayer.shared.toggle(id: id, file: url, handle: h) { self.error = msg }
         } catch {
             self.error = "下载失败：\(error.localizedDescription)"
         }

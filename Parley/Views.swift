@@ -156,6 +156,7 @@ struct RoomListView: View {
             .navigationDestination(for: String.self) { id in
                 ChatView(roomId: id)
             }
+            .onChange(of: path) { p in ActiveChat.roomId = p.last }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button { showSettings = true } label: { Image(systemName: "gearshape") }
@@ -468,6 +469,32 @@ struct NewChatView: View {
                         }
                     }
                 }
+                let friendList = model.friends.filter {
+                    term.isEmpty || ($0.displayName ?? "").localizedCaseInsensitiveContains(term)
+                        || $0.userId.localizedCaseInsensitiveContains(term)
+                }
+                if !friendList.isEmpty {
+                    Section("我的好友（点击选择）") {
+                        ForEach(friendList, id: \.userId) { u in
+                            Button {
+                                if let i = selected.firstIndex(where: { $0.userId == u.userId }) { selected.remove(at: i) }
+                                else { selected.append(u) }
+                            } label: {
+                                HStack {
+                                    AvatarView(url: u.avatarUrl, name: u.displayName ?? Config.shortName(u.userId), size: 36)
+                                    Text(u.displayName ?? Config.shortName(u.userId)).foregroundStyle(.primary)
+                                    Spacer()
+                                    if selected.contains(where: { $0.userId == u.userId }) {
+                                        Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor)
+                                    } else {
+                                        Image(systemName: "circle").foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !results.isEmpty {
                 Section("搜索结果") {
                     ForEach(results, id: \.userId) { u in
                         Button {
@@ -483,9 +510,10 @@ struct NewChatView: View {
                         }
                     }
                 }
+                }
                 if let error { Text(error).foregroundStyle(.red).font(.footnote) }
             }
-            .searchable(text: $term, prompt: "输入用户名搜索")
+            .searchable(text: $term, prompt: "搜索好友或输入用户名")
             .onChange(of: term) { t in
                 Task {
                     try? await Task.sleep(nanoseconds: 300_000_000)

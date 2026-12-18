@@ -49,6 +49,7 @@ targets:
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         ITSAppUsesNonExemptEncryption: false
         NSPhotoLibraryUsageDescription: 发送图片需要访问您选择的照片
+        NSPhotoLibraryAddUsageDescription: 把聊天中的图片保存到您的相册
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.hkkaifu.parley

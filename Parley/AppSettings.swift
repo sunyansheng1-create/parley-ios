@@ -44,17 +44,19 @@ enum VibrationMode: String, CaseIterable, Identifiable {
 }
 
 enum ThemeChoice: String, CaseIterable, Identifiable {
-    case system, light, dark
+    case auto, system, light, dark
     var id: String { rawValue }
     var title: String {
         switch self {
+        case .auto: return "夜间自动（19:00–07:00 深色）"
         case .system: return "跟随系统"
         case .light: return "浅色"
         case .dark: return "深色"
         }
     }
-    var scheme: ColorScheme? {
+    func scheme(night: Bool) -> ColorScheme? {
         switch self {
+        case .auto: return night ? .dark : .light
         case .system: return nil
         case .light: return .light
         case .dark: return .dark
@@ -72,7 +74,16 @@ final class AppSettings: ObservableObject {
     @Published var ringtone: RingtoneChoice { didSet { d.set(ringtone.rawValue, forKey: "ringtone.v2") } }
     @Published var vibration: VibrationMode { didSet { d.set(vibration.rawValue, forKey: "vibration") } }
     @Published var lowDataCalls: Bool { didSet { d.set(lowDataCalls, forKey: "lowDataCalls") } }
-    @Published var theme: ThemeChoice { didSet { d.set(theme.rawValue, forKey: "theme") } }
+    @Published var theme: ThemeChoice { didSet { d.set(theme.rawValue, forKey: "theme"); refreshNight() } }
+    @Published private(set) var isNight = AppSettings.computeNight()
+    var scheme: ColorScheme? { theme.scheme(night: isNight) }
+
+    nonisolated static func computeNight(_ date: Date = Date()) -> Bool {
+        let h = Calendar.current.component(.hour, from: date)
+        return h >= 19 || h < 7
+    }
+    func refreshNight() { let n = Self.computeNight(); if n != isNight { isNight = n } }
+    private var nightTimer: Timer?
     @Published var chatFontSize: Double { didSet { d.set(chatFontSize, forKey: "chatFontSize") } }
     @Published var showPreview: Bool { didSet { g.set(showPreview, forKey: "showPreview") } }
     @Published var notifySound: Bool { didSet { g.set(notifySound, forKey: "notifySound") } }
@@ -84,12 +95,15 @@ final class AppSettings: ObservableObject {
         ringtone = RingtoneChoice(rawValue: d.string(forKey: "ringtone.v2") ?? "") ?? .alarm
         vibration = VibrationMode(rawValue: d.string(forKey: "vibration") ?? "") ?? .continuous
         lowDataCalls = d.bool(forKey: "lowDataCalls")
-        theme = ThemeChoice(rawValue: d.string(forKey: "theme") ?? "") ?? .system
+        theme = ThemeChoice(rawValue: d.string(forKey: "theme") ?? "") ?? .auto
         let fs = d.double(forKey: "chatFontSize")
         chatFontSize = fs == 0 ? 16 : fs
         showPreview = g.object(forKey: "showPreview") as? Bool ?? true
         notifySound = g.object(forKey: "notifySound") as? Bool ?? true
         enterToSend = d.bool(forKey: "enterToSend")
+        nightTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refreshNight() }
+        }
     }
 
     // MARK: ringtone preview

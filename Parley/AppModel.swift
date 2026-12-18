@@ -15,6 +15,7 @@ struct RoomSummary: Identifiable, Equatable {
     var isInvite: Bool
     var isFavourite = false
     var isMuted = false
+    var heroIds: [String] = []
 
     static func == (l: RoomSummary, r: RoomSummary) -> Bool {
         l.id == r.id && l.name == r.name && l.avatarUrl == r.avatarUrl && l.lastMessage == r.lastMessage
@@ -292,7 +293,8 @@ final class AppModel: ObservableObject {
                            isDirect: info.isDirect,
                            isInvite: invited,
                            isFavourite: info.isFavourite,
-                           isMuted: info.cachedUserDefinedNotificationMode == .mute)
+                           isMuted: info.cachedUserDefinedNotificationMode == .mute,
+                           heroIds: info.heroes.map(\.userId))
     }
 
     func room(id: String) -> Room? {
@@ -378,6 +380,21 @@ final class AppModel: ObservableObject {
     }
 
     /// Look a person up by plain user name ("alice"); the server suffix is added for them.
+    /// People you already have a one-to-one chat with.
+    var friends: [UserProfile] {
+        var seen = Set<String>()
+        var out: [UserProfile] = []
+        for r in rooms where r.isDirect && !r.isInvite {
+            guard let pid = r.heroIds.first(where: { $0 != userId }), seen.insert(pid).inserted else { continue }
+            out.append(UserProfile(userId: pid, displayName: r.name, avatarUrl: r.avatarUrl))
+        }
+        return out.sorted { ($0.displayName ?? $0.userId).localizedCompare($1.displayName ?? $1.userId) == .orderedAscending }
+    }
+
+    func invite(userId uid: String, to room: Room) async throws {
+        try await room.inviteUserById(userId: uid)
+    }
+
     func lookupUser(_ input: String) async -> UserProfile? {
         guard let c = client else { return nil }
         let id = Config.fullUserId(input)
