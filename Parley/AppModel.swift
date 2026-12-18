@@ -4,6 +4,17 @@ import UIKit
 import UserNotifications
 import MatrixRustSDK
 
+/// A contact (friend or search hit).
+struct Person: Hashable {
+    let userId: String
+    let displayName: String?
+    let avatarUrl: String?
+    init(userId: String, displayName: String?, avatarUrl: String?) {
+        self.userId = userId; self.displayName = displayName; self.avatarUrl = avatarUrl
+    }
+    init(_ p: UserProfile) { self.init(userId: p.userId, displayName: p.displayName, avatarUrl: p.avatarUrl) }
+}
+
 struct RoomSummary: Identifiable, Equatable {
     let id: String
     var name: String
@@ -381,12 +392,12 @@ final class AppModel: ObservableObject {
 
     /// Look a person up by plain user name ("alice"); the server suffix is added for them.
     /// People you already have a one-to-one chat with.
-    var friends: [UserProfile] {
+    var friends: [Person] {
         var seen = Set<String>()
-        var out: [UserProfile] = []
+        var out: [Person] = []
         for r in rooms where r.isDirect && !r.isInvite {
             guard let pid = r.heroIds.first(where: { $0 != userId }), seen.insert(pid).inserted else { continue }
-            out.append(UserProfile(userId: pid, displayName: r.name, avatarUrl: r.avatarUrl))
+            out.append(Person(userId: pid, displayName: r.name, avatarUrl: r.avatarUrl))
         }
         return out.sorted { ($0.displayName ?? $0.userId).localizedCompare($1.displayName ?? $1.userId) == .orderedAscending }
     }

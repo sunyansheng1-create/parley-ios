@@ -445,7 +445,7 @@ struct NewChatView: View {
 
     @State private var term = ""
     @State private var results: [UserProfile] = []
-    @State private var selected: [UserProfile] = []
+    @State private var selected: [Person] = []
     @State private var groupName = ""
     @State private var busy = false
     @State private var error: String?
@@ -498,7 +498,7 @@ struct NewChatView: View {
                 Section("搜索结果") {
                     ForEach(results, id: \.userId) { u in
                         Button {
-                            if !selected.contains(where: { $0.userId == u.userId }) { selected.append(u) }
+                            if !selected.contains(where: { $0.userId == u.userId }) { selected.append(Person(u)) }
                         } label: {
                             HStack {
                                 AvatarView(url: u.avatarUrl, name: u.displayName ?? Config.shortName(u.userId), size: 36)

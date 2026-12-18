@@ -20,7 +20,7 @@ struct GroupInfoView: View {
     @State private var added: Set<String> = []
     @State private var busyId: String?
     @State private var term = ""
-    @State private var results: [UserProfile] = []
+    @State private var results: [Person] = []
     @State private var error: String?
 
     private var memberIds: Set<String> { Set(members.map(\.id)).union(added) }
@@ -61,7 +61,7 @@ struct GroupInfoView: View {
                 Task {
                     try? await Task.sleep(nanoseconds: 300_000_000)
                     guard t == term else { return }
-                    results = t.isEmpty ? [] : await model.searchUsers(t)
+                    results = t.isEmpty ? [] : await model.searchUsers(t).map(Person.init)
                 }
             }
             .navigationTitle(title)
@@ -71,7 +71,7 @@ struct GroupInfoView: View {
         }
     }
 
-    @ViewBuilder private func row(_ u: UserProfile) -> some View {
+    @ViewBuilder private func row(_ u: Person) -> some View {
         let name = u.displayName ?? Config.shortName(u.userId)
         let isIn = memberIds.contains(u.userId)
         Button {
@@ -96,7 +96,7 @@ struct GroupInfoView: View {
         .disabled(isIn || busyId != nil)
     }
 
-    private func add(_ u: UserProfile) async {
+    private func add(_ u: Person) async {
         busyId = u.userId
         defer { busyId = nil }
         do {
