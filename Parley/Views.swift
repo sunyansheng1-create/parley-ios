@@ -156,7 +156,10 @@ struct RoomListView: View {
             .navigationDestination(for: String.self) { id in
                 ChatView(roomId: id)
             }
-            .onChange(of: path) { p in ActiveChat.roomId = p.last }
+            .onChange(of: path) { p in
+                ActiveChat.roomId = p.last
+                if p.isEmpty { ActiveChat.title = ""; ActiveChat.isDirect = false }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button { showSettings = true } label: { Image(systemName: "gearshape") }

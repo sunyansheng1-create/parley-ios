@@ -92,7 +92,10 @@ struct ChatContent: View {
         .sheet(isPresented: $showGroupInfo) { GroupInfoView(room: room, title: tl.title) }
         .overlay { if recorder.isRecording { recordingHUD } }
         .task { await tl.start() }
-        .onAppear { ActiveChat.roomId = tl.roomId }
+        .onAppear { syncActive() }
+        .onChange(of: tl.peerName) { _ in syncActive() }
+        .onChange(of: tl.title) { _ in syncActive() }
+        .onChange(of: tl.isDirect) { _ in syncActive() }
         .onDisappear {
             tl.stop()
             VoicePlayer.shared.stop()
@@ -132,15 +135,8 @@ struct ChatContent: View {
     }
 
     private var composer: some View {
-        HStack(alignment: .bottom, spacing: 6) {
-            Button {
-                withAnimation(.easeOut(duration: 0.2)) {
-                    showPlus.toggle()
-                    if showPlus { focused = false; showEmoji = false }
-                }
-            } label: {
-                Image(systemName: showPlus ? "xmark.circle" : "plus.circle").font(.title2).padding(6)
-            }
+        HStack(alignment: .bottom, spacing: 4) {
+            // Left: voice message only.
             Button {
                 voiceMode.toggle()
                 if voiceMode {
@@ -150,7 +146,7 @@ struct ChatContent: View {
                     focused = true
                 }
             } label: {
-                Image(systemName: voiceMode ? "keyboard" : "mic.circle").font(.title2).padding(.vertical, 6)
+                Image(systemName: voiceMode ? "keyboard" : "mic.circle").font(.title2).padding(6)
             }
             if voiceMode {
                 holdToTalk
@@ -160,13 +156,24 @@ struct ChatContent: View {
                     .focused($focused)
                     .padding(8)
                     .background(.quaternary, in: RoundedRectangle(cornerRadius: 16))
+            }
+            // Right: "+" first, emoji second, then send.
+            Button {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    showPlus.toggle()
+                    if showPlus { focused = false; showEmoji = false }
+                }
+            } label: {
+                Image(systemName: showPlus ? "xmark.circle" : "plus.circle").font(.title2).padding(6)
+            }
+            if !voiceMode {
                 Button {
                     withAnimation(.easeOut(duration: 0.2)) {
                         showEmoji.toggle()
                         if showEmoji { focused = false; showPlus = false }
                     }
                 } label: {
-                    Image(systemName: showEmoji ? "keyboard" : "face.smiling").font(.title3).padding(8)
+                    Image(systemName: showEmoji ? "keyboard" : "face.smiling").font(.title2).padding(6)
                 }
                 Button {
                     let t = text; text = ""
@@ -178,7 +185,13 @@ struct ChatContent: View {
                 .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
-        .padding(.horizontal, 8).padding(.vertical, 6)
+        .padding(.horizontal, 6).padding(.vertical, 6)
+    }
+
+    private func syncActive() {
+        ActiveChat.roomId = tl.roomId
+        ActiveChat.title = tl.isDirect ? tl.peerName : tl.title
+        ActiveChat.isDirect = tl.isDirect
     }
 
     private var holdToTalk: some View {

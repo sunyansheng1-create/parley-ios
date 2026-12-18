@@ -148,6 +148,7 @@ struct SettingsView: View {
                             Text("苹果推送注册失败：\(model.apnsError)").font(.footnote).foregroundStyle(.red)
                         }
                         LabeledContent("设备令牌", value: model.pushToken.isEmpty ? "未获取" : "…" + model.pushToken.suffix(8))
+                        Text("最近通知：" + (Config.sharedDefaults.string(forKey: "lastPresent") ?? "无")).font(.footnote).foregroundStyle(.secondary)
                         LabeledContent("服务器", value: Config.homeserver.replacingOccurrences(of: "https://", with: ""))
                         Button(testing ? "发送中…" : "发送测试推送") {
                             Task {

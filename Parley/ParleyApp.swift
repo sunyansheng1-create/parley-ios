@@ -28,8 +28,18 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
         // Looking at that very chat right now: no banner, no sound.
-        if let rid = notification.request.content.userInfo["room_id"] as? String,
-           rid == ActiveChat.roomId { return [] }
+        let c = notification.request.content
+        let rid = c.userInfo["room_id"] as? String
+        let active = ActiveChat.roomId
+        var why = ""
+        if let active {
+            if rid == active { why = "room_id" }
+            else if !c.threadIdentifier.isEmpty && c.threadIdentifier == active { why = "thread" }
+            else if ActiveChat.isDirect && !ActiveChat.title.isEmpty && c.title == ActiveChat.title { why = "title" }
+        }
+        let log = "收到(\(c.title)) room_id=\(rid ?? "无") thread=\(c.threadIdentifier.isEmpty ? "无" : "有") 当前=\(active == nil ? "无" : "有") → \(why.isEmpty ? "显示" : "静音·" + why)"
+        Config.sharedDefaults.set(log, forKey: "lastPresent")
+        if !why.isEmpty { return [] }
         return [.banner, .sound, .badge]
     }
 

@@ -6,6 +6,8 @@ import MatrixRustSDK
 /// The chat currently on screen (so its own notifications can be silenced while it is open).
 enum ActiveChat {
     nonisolated(unsafe) static var roomId: String?
+    nonisolated(unsafe) static var title: String = ""
+    nonisolated(unsafe) static var isDirect = false
 }
 
 enum ChatItemKind {
