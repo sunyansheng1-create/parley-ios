@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Parley 可以安装了</title>
+<style>
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.65 -apple-system,"PingFang SC",sans-serif; color:#14213d; background:#f6f8fc; }
+  .wrap { max-width:520px; margin:0 auto; padding:calc(env(safe-area-inset-top) + 40px) 22px 48px; text-align:center; }
+  img.icon { width:96px; height:96px; border-radius:22px; box-shadow:0 4px 14px rgba(20,33,61,.18); }
+  h1 { font-size:28px; margin:18px 0 4px; }
+  .ok { color:#1a8f4b; font-weight:600; }
+  .btn { display:block; background:#2f6df6; color:#fff; text-decoration:none; font-weight:700; padding:17px; border-radius:16px; font-size:19px; margin:26px 0 8px; }
+  .card { background:#fff; border-radius:16px; padding:16px 20px; margin-top:20px; box-shadow:0 1px 3px rgba(20,33,61,.07); text-align:left; font-size:14px; color:#5d6b85; }
+  .card b { color:#14213d; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <img class="icon" src="/icon.png" alt="Parley">
+  <h1>Parley 可以安装了</h1>
+  <div class="ok">✓ 你的设备已登记，安装包打包完成</div>
+  <a class="btn" id="install" href="itms-services://?action=download-manifest&url=https://im.koifortune.top/dl/manifest.plist">点这里安装 Parley</a>
+  <div style="font-size:13px;color:#8a96ad">点击后系统会弹出“是否安装”，选“安装”，然后回到桌面等待图标下载完成。</div>
+  <div class="card">
+    <b>提示</b><br>
+    · 请用 iPhone 的 Safari 打开本页。<br>
+    · 安装后直接打开即可，无需到“设置”里信任证书。<br>
+    · 以后有新版本，重新打开这个页面再点一次安装即可覆盖更新（数据不会丢）。
+  </div>
+  <p style="font-size:13px"><a href="/" style="color:#2f6df6">返回首页</a></p>
+</div>
+<script>
+// If someone opens this page for a device that is not ready, send them to the progress page.
+const u = new URLSearchParams(location.search).get('u') || '';
+if (u) fetch('/udid/status?u=' + encodeURIComponent(u), {cache: 'no-store'}).then(r => r.json()).then(r => {
+  if (r.state !== 'ready') location.replace('/udid/done.html?u=' + encodeURIComponent(u));
+}).catch(() => {});
+</script>
+</body>
+</html>

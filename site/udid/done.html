@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Parley 设备登记结果</title>
+<title>Parley 设备登记进度</title>
 <style>
   * { box-sizing:border-box; }
   body { margin:0; font:16px/1.65 -apple-system,"PingFang SC",sans-serif; color:#14213d; background:#f6f8fc; }
@@ -11,9 +11,19 @@
   h1 { font-size:26px; margin:0 0 6px; }
   .card { background:#fff; border-radius:16px; padding:20px 22px; margin-top:18px; box-shadow:0 1px 3px rgba(20,33,61,.07); }
   code { word-break:break-all; font-size:14px; background:#eef2fb; padding:4px 8px; border-radius:8px; display:block; margin-top:6px; }
-  .btn { display:none; background:#2f6df6; color:#fff; text-decoration:none; font-weight:600; padding:15px; border-radius:14px; text-align:center; font-size:17px; margin-top:16px; }
-  .st { font-weight:600; }
-  .ok { color:#1a8f4b; } .wait { color:#c27a00; }
+  .bar { height:12px; background:#e4eaf7; border-radius:8px; overflow:hidden; margin:14px 0 6px; }
+  .fill { height:100%; width:0; border-radius:8px; background:linear-gradient(90deg,#2f6df6,#5b9bff); transition:width .9s ease;
+          background-size:28px 28px; animation:stripe 1s linear infinite;
+          background-image:linear-gradient(135deg,rgba(255,255,255,.22) 25%,transparent 25%,transparent 50%,rgba(255,255,255,.22) 50%,rgba(255,255,255,.22) 75%,transparent 75%); }
+  .fill.done { animation:none; background:#1a8f4b; }
+  @keyframes stripe { to { background-position:28px 0; } }
+  .row { display:flex; justify-content:space-between; font-size:14px; color:#5d6b85; }
+  .st { font-weight:600; font-size:18px; }
+  ul.steps { list-style:none; padding:0; margin:16px 0 0; }
+  ul.steps li { padding:5px 0 5px 30px; position:relative; color:#8a96ad; }
+  ul.steps li::before { content:"○"; position:absolute; left:4px; }
+  ul.steps li.on { color:#14213d; font-weight:600; } ul.steps li.on::before { content:"◔"; color:#2f6df6; }
+  ul.steps li.ok { color:#1a8f4b; } ul.steps li.ok::before { content:"✓"; color:#1a8f4b; font-weight:700; }
 </style>
 </head>
 <body>
@@ -24,29 +34,69 @@
     <code id="udid">-</code>
   </div>
   <div class="card">
-    <div class="st wait" id="st">正在登记中…</div>
-    <p id="hint" style="color:#5d6b85;margin:8px 0 0">我们会自动登记并重新打包，通常 10 分钟内完成。本页会自动刷新，可以先去做别的事，回来再看。</p>
-    <a class="btn" id="install" href="itms-services://?action=download-manifest&url=https://im.koifortune.top/dl/manifest.plist">安装 Parley</a>
+    <div class="st" id="st">正在登记中…</div>
+    <div class="bar"><div class="fill" id="fill"></div></div>
+    <div class="row"><span id="pct">0%</span><span id="eta"></span></div>
+    <ul class="steps">
+      <li id="s1">设备信息已提交</li>
+      <li id="s2">登记设备到开发者账号</li>
+      <li id="s3">为你的设备打包专属安装包</li>
+      <li id="s4">完成，自动进入安装页</li>
+    </ul>
+    <p id="hint" style="color:#5d6b85;margin:14px 0 0;font-size:14px">全程通常 10～15 分钟。本页会自动更新，完成后自动跳转到安装页；你也可以先去做别的事，稍后重新打开这个页面。</p>
   </div>
   <p style="text-align:center;font-size:13px"><a href="/" style="color:#2f6df6">返回首页</a></p>
 </div>
 <script>
 const u = new URLSearchParams(location.search).get('u') || '';
 document.getElementById('udid').textContent = u || '（未获取到）';
-const st = document.getElementById('st'), hint = document.getElementById('hint'), btn = document.getElementById('install');
+const $ = id => document.getElementById(id);
+let S = null, skew = 0, shown = 0, finished = false;
+
+function fmt(sec) { sec = Math.max(0, Math.floor(sec)); return Math.floor(sec / 60) + ' 分 ' + String(sec % 60).padStart(2, '0') + ' 秒'; }
+
+// Estimated progress: registering waits for the next build slot (<= ~10 min), packaging takes ~9 min.
+function target(now) {
+  if (!S) return 3;
+  if (S.state === 'ready') return 100;
+  const added = S.added || now;
+  if (S.state === 'registered') {
+    const t = now - (S.registered_at || added);
+    return 40 + Math.min(t / 540, 1) * 52;          // 40 -> 92, then wait for the real signal
+  }
+  return 8 + Math.min((now - added) / 600, 1) * 27; // 8 -> 35
+}
+
+function render() {
+  const now = Date.now() / 1000 + skew;
+  const t = target(now);
+  shown += (t - shown) * 0.3;                       // glide, never jump backwards
+  const p = S && S.state === 'ready' ? 100 : Math.min(shown, 96);
+  $('fill').style.width = p + '%';
+  $('pct').textContent = Math.floor(p) + '%';
+  const steps = ['s1', 's2', 's3', 's4'].map($);
+  const st = S ? S.state : 'pending';
+  const idx = st === 'ready' ? 4 : st === 'registered' ? 2 : 1;   // index of the step in progress
+  steps.forEach((el, i) => { el.className = i < idx ? 'ok' : (i === idx ? 'on' : ''); });
+  if (S && S.added) $('eta').textContent = '已等待 ' + fmt(now - S.added);
+  if (st === 'ready') {
+    $('st').textContent = '打包完成！正在进入安装页…';
+    $('fill').classList.add('done');
+    if (!finished) { finished = true; setTimeout(() => location.replace('/udid/install.html?u=' + encodeURIComponent(u)), 1500); }
+  } else {
+    $('st').textContent = st === 'registered' ? '设备已登记，正在打包…' : (S ? '正在登记设备…' : '正在查询…');
+  }
+}
+
 async function poll() {
   try {
-    const r = await (await fetch('/udid/status?u=' + encodeURIComponent(u), {cache:'no-store'})).json();
-    if (r.state === 'ready') {
-      st.textContent = '可以安装了'; st.className = 'st ok';
-      hint.textContent = '点下面的按钮安装；安装后到“设置 → 通用 → VPN 与设备管理”无需信任操作，直接打开即可。';
-      btn.style.display = 'block'; return;
-    }
-    st.textContent = r.state === 'registered' ? '设备已登记，正在打包…' : '正在登记中…';
+    const r = await (await fetch('/udid/status?u=' + encodeURIComponent(u), {cache: 'no-store'})).json();
+    if (r.state === 'unknown') { $('st').textContent = '没有找到这台设备，请回到登记页重新操作'; return; }
+    S = r; skew = r.now - Date.now() / 1000;
   } catch (e) {}
-  setTimeout(poll, 10000);
+  if (!finished) setTimeout(poll, 5000);
 }
-if (u) poll();
+if (u) { poll(); setInterval(render, 1000); render(); }
 </script>
 </body>
 </html>

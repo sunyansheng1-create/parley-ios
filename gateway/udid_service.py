@@ -161,9 +161,15 @@ def status():
     d = load().get(u)
     if not d:
         return jsonify(state="unknown")
+    # The timestamps let the page draw a progress bar that survives reloads.
+    extra = dict(added=d.get("added"), registered_at=d.get("registered_at"), now=int(time.time()))
+    resp = None
     if sha(u) in built_hashes():
-        return jsonify(state="ready")
-    return jsonify(state="registered" if d.get("registered") else "pending")
+        resp = jsonify(state="ready", **extra)
+    else:
+        resp = jsonify(state="registered" if d.get("registered") else "pending", **extra)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 def _auth():
@@ -188,6 +194,7 @@ def mark():
         for u in udids:
             if u.upper() in d:
                 d[u.upper()]["registered"] = True
+                d[u.upper()].setdefault("registered_at", int(time.time()))
         save(d)
     return jsonify(ok=True)
 
