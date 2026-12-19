@@ -81,6 +81,7 @@ final class TimelineModel: ObservableObject {
     private var raw: [TimelineItem] = []
     private var fileHandle: MediaFileHandle?
     private var paginating = false
+    private var loaded = false
     private var reachedStart = false
 
     init(room: Room, client: Client) {
@@ -109,12 +110,14 @@ final class TimelineModel: ObservableObject {
             })
             await loadMore()
             await markRead()
+            loaded = true
         } catch {
             self.error = "打开聊天失败：\(error.localizedDescription)"
         }
     }
 
     func stop() {
+        loaded = false
         handle = nil
         timeline = nil
     }
@@ -152,7 +155,15 @@ final class TimelineModel: ObservableObject {
             case .reset(let v): raw = v
             }
         }
+        let prevLast = items.last?.id
         items = Self.collapseUndecrypted(raw.compactMap { Self.map($0, me: myId) })
+        if loaded, let l = items.last, l.id != prevLast, !l.isOwn, abs(l.time.timeIntervalSinceNow) < 20,
+           CallManager.shared.phase == .idle {
+            switch l.kind {
+            case .system, .date, .readMarker, .undecrypted: break
+            default: AppSettings.shared.playChime()
+            }
+        }
         Task { await markRead() }
     }
 

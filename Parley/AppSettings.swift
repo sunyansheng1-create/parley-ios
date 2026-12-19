@@ -3,11 +3,12 @@ import AVFoundation
 import AudioToolbox
 
 enum RingtoneChoice: String, CaseIterable, Identifiable {
-    case alarm, bell, siren, impact, classic, soft, digital, silent
+    case lounge, alarm, bell, siren, impact, classic, soft, digital, silent
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .alarm: return "闹钟（推荐）"
+        case .lounge: return "聊天室铃声（推荐）"
+        case .alarm: return "闹钟"
         case .bell: return "清脆铃声"
         case .siren: return "警报"
         case .impact: return "重击"
@@ -92,7 +93,7 @@ final class AppSettings: ObservableObject {
     private init() {
         let d = UserDefaults.standard
         let g = Config.sharedDefaults
-        ringtone = RingtoneChoice(rawValue: d.string(forKey: "ringtone.v2") ?? "") ?? .alarm
+        ringtone = RingtoneChoice(rawValue: d.string(forKey: "ringtone.v2") ?? "") ?? .lounge
         vibration = VibrationMode(rawValue: d.string(forKey: "vibration") ?? "") ?? .continuous
         lowDataCalls = d.bool(forKey: "lowDataCalls")
         theme = ThemeChoice(rawValue: d.string(forKey: "theme") ?? "") ?? .auto
@@ -107,6 +108,17 @@ final class AppSettings: ObservableObject {
     }
 
     // MARK: ringtone preview
+    private var chimePlayer: AVAudioPlayer?
+    /// The short new-message sound from the web chat room.
+    func playChime() {
+        guard notifySound, let url = Bundle.main.url(forResource: "chime", withExtension: "wav") else { return }
+        try? AVAudioSession.sharedInstance().setCategory(.ambient, mode: .default)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        chimePlayer = try? AVAudioPlayer(contentsOf: url)
+        chimePlayer?.volume = 0.8
+        chimePlayer?.play()
+    }
+
     private var player: AVAudioPlayer?
     func preview(_ r: RingtoneChoice) {
         player?.stop()

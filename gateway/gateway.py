@@ -72,13 +72,14 @@ def health():
 def notify():
     body = request.get_json(force=True, silent=True) or {}
     n = body.get("notification") or {}
+    log.info("notify keys=%s room=%s event=%s", sorted(n.keys()), bool(n.get("room_id")), bool(n.get("event_id")))
     rejected = []
     counts = n.get("counts") or {}
     payload = {
         "aps": {
             "alert": {"title": "Parley", "body": "New message"},
             "mutable-content": 1,
-            "sound": "default",
+            "sound": "chime.wav",
         },
         "room_id": n.get("room_id"),
         "event_id": n.get("event_id"),

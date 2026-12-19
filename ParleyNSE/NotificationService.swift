@@ -29,7 +29,7 @@ final class NotificationService: UNNotificationServiceExtension {
         let withSound = prefs.object(forKey: "notifySound") as? Bool ?? true
         content.title = "Parley"
         content.body = "你有一条新消息"
-        content.sound = withSound ? .default : nil
+        content.sound = withSound ? UNNotificationSound(named: UNNotificationSoundName("chime.wav")) : nil
         guard let roomId = userInfo["room_id"] as? String,
               let eventId = userInfo["event_id"] as? String,
               let stored = SessionStore.load() else { return content }

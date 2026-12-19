@@ -37,7 +37,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             else if !c.threadIdentifier.isEmpty && c.threadIdentifier == active { why = "thread" }
             else if ActiveChat.isDirect && !ActiveChat.title.isEmpty && c.title == ActiveChat.title { why = "title" }
         }
-        let log = "收到(\(c.title)) room_id=\(rid ?? "无") thread=\(c.threadIdentifier.isEmpty ? "无" : "有") 当前=\(active == nil ? "无" : "有") → \(why.isEmpty ? "显示" : "静音·" + why)"
+        // The notification extension could not resolve the sender (shows the generic text) while a chat
+        // is open on screen: that is, in practice, the person we are talking to. Stay quiet.
+        if why.isEmpty, active != nil, c.title == "Parley", c.body == "你有一条新消息" || c.body == "New message" { why = "generic" }
+        let keys = c.userInfo.keys.compactMap { $0 as? String }.filter { $0 != "aps" }.sorted().joined(separator: ",")
+        let log = "收到(keys=\(keys)) (\(c.title)) room_id=\(rid ?? "无") thread=\(c.threadIdentifier.isEmpty ? "无" : "有") 当前=\(active == nil ? "无" : "有") → \(why.isEmpty ? "显示" : "静音·" + why)"
         Config.sharedDefaults.set(log, forKey: "lastPresent")
         if !why.isEmpty { return [] }
         return [.banner, .sound, .badge]
