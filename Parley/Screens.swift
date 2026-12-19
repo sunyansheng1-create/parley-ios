@@ -167,6 +167,8 @@ struct SettingsView: View {
                         LabeledContent("设备令牌", value: model.pushToken.isEmpty ? "未获取" : "…" + model.pushToken.suffix(8))
                         Text("最近通知：" + (Config.sharedDefaults.string(forKey: "lastPresent") ?? "无")).font(.footnote).foregroundStyle(.secondary)
                         LabeledContent("服务器", value: Config.homeserver.replacingOccurrences(of: "https://", with: ""))
+                        Text("最近通话记录：\n" + ((UserDefaults.standard.stringArray(forKey: "callLog") ?? []).suffix(14).joined(separator: "\n")))
+                            .font(.footnote).foregroundStyle(.secondary).textSelection(.enabled)
                         Button(testing ? "发送中…" : "发送测试推送") {
                             Task {
                                 testing = true

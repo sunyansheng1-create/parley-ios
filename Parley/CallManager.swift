@@ -13,13 +13,13 @@ enum CallPhase: Equatable { case idle, outgoing, incoming, active, ended }
 private final class RoomObserver: RoomDelegate, @unchecked Sendable {
     var onReconnecting: (() -> Void)?
     var onReconnected: (() -> Void)?
-    var onDisconnect: (() -> Void)?
+    var onDisconnect: ((Room) -> Void)?
     var onQuality: ((Bool) -> Void)?
     var onQualityLevel: ((ConnectionQuality) -> Void)?
 
     func roomIsReconnecting(_ room: Room) { onReconnecting?() }
     func roomDidReconnect(_ room: Room) { onReconnected?() }
-    func room(_ room: Room, didDisconnectWithError error: LiveKitError?) { onDisconnect?() }
+    func room(_ room: Room, didDisconnectWithError error: LiveKitError?) { onDisconnect?(room) }
     func room(_ room: Room, participant: Participant, didUpdateConnectionQuality quality: ConnectionQuality) {
         guard participant is LocalParticipant else { return }
         onQuality?(quality == .poor || quality == .lost)
@@ -125,6 +125,18 @@ final class CallManager: ObservableObject {
     private var ringWatch: Task<Void, Never>?
     private let monitor = NWPathMonitor()
 
+    private var answeredLocked = false
+    private var rejoins = 0
+    private var watchTask: Task<Void, Never>?
+
+    /// Small on-device call journal (Settings > 高级诊断) so a bad call can be explained afterwards.
+    nonisolated static func log(_ s: String) {
+        let f = DateFormatter(); f.dateFormat = "HH:mm:ss"
+        var a = UserDefaults.standard.stringArray(forKey: "callLog") ?? []
+        a.append("\(f.string(from: Date())) \(s)")
+        UserDefaults.standard.set(Array(a.suffix(60)), forKey: "callLog")
+    }
+
     private init() {}
 
     // MARK: - Lifecycle
@@ -143,7 +155,10 @@ final class CallManager: ObservableObject {
 
         observer.onReconnecting = { [weak self] in Task { @MainActor in self?.reconnecting = true } }
         observer.onReconnected = { [weak self] in Task { @MainActor in self?.reconnecting = false } }
-        observer.onDisconnect = { [weak self] in Task { @MainActor in self?.roomDropped() } }
+        observer.onDisconnect = { [weak self] old in Task { @MainActor in
+            guard let self, old === self.room else { return }      // ignore rooms we replaced on purpose
+            Self.log("房间断开，重新加入"); self.roomDropped()
+        } }
         observer.onQuality = { [weak self] poor in Task { @MainActor in self?.localPoor = poor } }
         observer.onQualityLevel = { [weak self] q in Task { @MainActor in self?.qualityLevel = q } }
 
@@ -168,6 +183,7 @@ final class CallManager: ObservableObject {
     }
 
     func appBecameActive() {
+        maybeRejoinAfterUnlock()
         registerVoip()
         Task { await checkPending() }
     }
@@ -367,6 +383,8 @@ final class CallManager: ObservableObject {
         stopInAppRing()
         isOutgoing = false
         answering = true
+        answeredLocked = UIApplication.shared.applicationState != .active
+        Self.log("接听（\(answeredLocked ? "锁屏/后台" : "前台")）")
         Task { await accept() }
     }
 
@@ -388,6 +406,7 @@ final class CallManager: ObservableObject {
 
     func audioDidActivate() {
         audioActive = true
+        Self.log("系统音频会话已激活")
         stopInAppRing()
         let s = AVAudioSession.sharedInstance()
         try? s.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP])
@@ -409,6 +428,9 @@ final class CallManager: ObservableObject {
         isOutgoing = outgoing
         endAsDecline = false
         answering = false
+        answeredLocked = false
+        rejoins = 0
+        Self.log(outgoing ? "发起通话" : "收到来电")
         self.peerId = peerId
         peerName = name
         phase = outgoing ? .outgoing : .incoming
@@ -477,7 +499,10 @@ final class CallManager: ObservableObject {
             mediaConnected = true
             reconnecting = false
             if activeSince == nil { activeSince = Date() }
+            Self.log("语音通道已连接")
             startAdapt()
+            startWatch()
+            maybeRejoinAfterUnlock()
         } catch {
             room = nil
             joining = false
@@ -552,6 +577,57 @@ final class CallManager: ObservableObject {
             _ = try await r.localParticipant.setMicrophone(enabled: true, publishOptions: publishOptions(for: p))
         } catch {
             // keep going with whatever is published; the next tick will retry
+        }
+    }
+
+    // MARK: - Audio self-healing
+
+    /// Answered from the lock screen: the audio engine was started while the app was still in the
+    /// background. Once the user unlocks, rebuild the voice connection so playback/capture start fresh.
+    private func maybeRejoinAfterUnlock() {
+        guard answeredLocked, phase == .active, mediaConnected,
+              UIApplication.shared.applicationState == .active else { return }
+        answeredLocked = false
+        rejoin(reason: "解锁后重建音频")
+    }
+
+    /// After connecting: if the peer is in the room but none of their audio is arriving, join again (max 2x).
+    private func startWatch() {
+        watchTask?.cancel()
+        let id = callId
+        watchTask = Task { @MainActor [weak self] in
+            for _ in 0..<3 {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard let self, !Task.isCancelled, id == self.callId, self.phase == .active,
+                      self.mediaConnected, let r = self.room else { return }
+                let peers = Array(r.remoteParticipants.values)
+                if peers.isEmpty { continue }
+                let hearing = peers.contains { p in p.audioTracks.contains { $0.isSubscribed } }
+                if hearing { return }
+                if self.rejoins < 2 {
+                    self.rejoins += 1
+                    self.rejoin(reason: "收不到对方音频")
+                    return
+                }
+            }
+        }
+    }
+
+    private func rejoin(reason: String) {
+        guard phase == .active, let j = join, !joining else { return }
+        Self.log("重新加入：\(reason)")
+        let old = room
+        room = nil
+        mediaConnected = false
+        reconnecting = true
+        joining = true
+        let spk = speaker
+        Task {
+            await old?.disconnect()
+            let s = AVAudioSession.sharedInstance()
+            try? s.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP])
+            try? s.overrideOutputAudioPort(spk ? .speaker : .none)
+            await connect(url: j.url, token: j.token, attempt: 0)
         }
     }
 
@@ -657,6 +733,7 @@ final class CallManager: ObservableObject {
         pingTask?.cancel(); pingTask = nil
         tickTask?.cancel(); tickTask = nil
         adaptTask?.cancel(); adaptTask = nil
+        watchTask?.cancel(); watchTask = nil
         stopRingback()
         stopVibration()
         stopInAppRing()
