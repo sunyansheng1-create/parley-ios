@@ -14,6 +14,10 @@
   .btn { display:block; background:#2f6df6; color:#fff; text-decoration:none; font-weight:700; padding:17px; border-radius:16px; font-size:19px; margin:26px 0 8px; }
   .card { background:#fff; border-radius:16px; padding:16px 20px; margin-top:20px; box-shadow:0 1px 3px rgba(20,33,61,.07); text-align:left; font-size:14px; color:#5d6b85; }
   .card b { color:#14213d; }
+  .started { display:none; background:#e8f6ee; border:1px solid #b9e2c9; color:#14532d; border-radius:16px; padding:18px 20px; margin-top:20px; text-align:left; }
+  .started h2 { margin:0 0 6px; font-size:19px; }
+  .started ol { margin:8px 0 0; padding-left:20px; }
+  .btn.sent { background:#1a8f4b; }
 </style>
 </head>
 <body>
@@ -22,6 +26,16 @@
   <h1>Parley 可以安装了</h1>
   <div class="ok">✓ 你的设备已登记，安装包打包完成</div>
   <a class="btn" id="install" href="itms-services://?action=download-manifest&url=https://im.koifortune.top/dl/manifest.plist">点这里安装 Parley</a>
+  <div class="started" id="started">
+    <h2>✓ 已开始安装</h2>
+    如果你在弹窗里点了“安装”，Parley 正在后台下载安装：
+    <ol>
+      <li>现在可以<b>回到手机桌面</b>（上滑或按 Home 键）。</li>
+      <li>在桌面找到灰色的 Parley 图标，下方会显示“正在等待… / 正在安装…”的进度。</li>
+      <li>图标变清晰后，点开即可使用。</li>
+    </ol>
+    <div style="font-size:13px;margin-top:8px">没有看到弹窗或图标？点上面的按钮再试一次。</div>
+  </div>
   <div style="font-size:13px;color:#8a96ad">点击后系统会弹出“是否安装”，选“安装”，然后回到桌面等待图标下载完成。</div>
   <div class="card">
     <b>提示</b><br>
@@ -32,6 +46,17 @@
   <p style="font-size:13px"><a href="/" style="color:#2f6df6">返回首页</a></p>
 </div>
 <script>
+// iOS shows its own "install?" prompt; once the user has tapped the button, tell them what happens next.
+document.getElementById("install").addEventListener("click", function () {
+  setTimeout(function () {
+    var b = document.getElementById("install");
+    b.textContent = "已发起安装 ✓（再点一次可重试）";
+    b.classList.add("sent");
+    var s = document.getElementById("started");
+    s.style.display = "block";
+    s.scrollIntoView({behavior: "smooth", block: "center"});
+  }, 700);
+});
 // If someone opens this page for a device that is not ready, send them to the progress page.
 const u = new URLSearchParams(location.search).get('u') || '';
 if (u) fetch('/udid/status?u=' + encodeURIComponent(u), {cache: 'no-store'}).then(r => r.json()).then(r => {
