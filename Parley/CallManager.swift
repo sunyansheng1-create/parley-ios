@@ -462,7 +462,9 @@ final class CallManager: ObservableObject {
                     join = (url, token)
                     phase = .active
                     activeSince = Date()
+                    Self.log("已向服务器确认接听（音频会话\(audioActive ? "已" : "未")激活）")
                     tryJoin()
+                    armJoinFallback()
                     return
                 }
                 if r.status == 409 || r.status == 404 {
@@ -477,9 +479,32 @@ final class CallManager: ObservableObject {
         teardown(message: "网络太差，无法接通")
     }
 
+    /// Answered from the lock screen the system sometimes never hands us the call audio session
+    /// (the server then sees the callee accept but never join). Do not wait for it forever: take the
+    /// audio session ourselves and join the voice channel anyway.
+    private func armJoinFallback() {
+        let id = callId
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard let self, id == self.callId, self.phase == .active, self.room == nil, !self.joining,
+                  self.join != nil, !self.audioActive else { return }
+            Self.log("2.5 秒内未收到系统音频会话，自行激活并加入")
+            let s = AVAudioSession.sharedInstance()
+            do {
+                try s.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP])
+                try s.setActive(true)
+            } catch {
+                Self.log("自行激活音频会话失败：\(error.localizedDescription)")
+            }
+            self.audioActive = true
+            self.tryJoin()
+        }
+    }
+
     private func tryJoin() {
         guard audioActive, let j = join, room == nil, !joining, phase == .active || phase == .outgoing else { return }
         joining = true
+        Self.log("开始加入语音通道")
         Task { await connect(url: j.url, token: j.token, attempt: 0) }
     }
 
@@ -504,6 +529,7 @@ final class CallManager: ObservableObject {
             startWatch()
             maybeRejoinAfterUnlock()
         } catch {
+            Self.log("语音通道连接失败(第\(attempt + 1)次)：\(error.localizedDescription)")
             room = nil
             joining = false
             guard callId != "", phase == .active || phase == .outgoing else { return }
