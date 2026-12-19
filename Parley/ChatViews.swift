@@ -23,6 +23,8 @@ struct ChatContent: View {
     @State private var micAllowed = false
     @State private var holding = false
     @State private var showGroupInfo = false
+    @State private var alertMode: MsgAlert = .sound
+    @State private var editTarget: EditTarget?
     @StateObject private var recorder = VoiceRecorder()
     @ObservedObject private var voicePlayer = VoicePlayer.shared
     let room: Room
@@ -79,7 +81,17 @@ struct ChatContent: View {
         .navigationTitle(tl.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Menu {
+                    ForEach(MsgAlert.allCases) { m in
+                        Button {
+                            alertMode = m
+                            settings.setAlert(m, for: tl.roomId)
+                        } label: {
+                            Label(m.title + (alertMode == m ? "  ✓" : ""), systemImage: m.icon)
+                        }
+                    }
+                } label: { Image(systemName: alertMode.icon) }
                 if tl.isDirect, let peer = tl.peerUserId {
                     Button {
                         Task { await call.startCall(to: peer, name: tl.peerName, roomId: tl.roomId) }
@@ -92,7 +104,7 @@ struct ChatContent: View {
         .sheet(isPresented: $showGroupInfo) { GroupInfoView(room: room, title: tl.title) }
         .overlay { if recorder.isRecording { recordingHUD } }
         .task { await tl.start() }
-        .onAppear { syncActive() }
+        .onAppear { syncActive(); alertMode = settings.alert(for: tl.roomId) }
         .onChange(of: tl.peerName) { _ in syncActive() }
         .onChange(of: tl.title) { _ in syncActive() }
         .onChange(of: tl.isDirect) { _ in syncActive() }
@@ -104,12 +116,20 @@ struct ChatContent: View {
         .onChange(of: focused) { f in if f { showEmoji = false; showPlus = false } }
         .fullScreenCover(isPresented: $showCamera) {
             CameraPicker { img in
-                if let data = img.jpegData(compressionQuality: 0.85) {
-                    Task { await tl.sendImageData(data, filename: "IMG_\(Int(Date().timeIntervalSince1970)).jpg", mime: "image/jpeg") }
-                }
+                let small = ImageCompressor.downscaled(img)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { editTarget = EditTarget(image: small) }
             }
             .ignoresSafeArea()
         }
+        .background(
+            Color.clear.fullScreenCover(item: $editTarget) { t in
+                ImageEditorView(image: t.image) { out in
+                    if let data = out.jpegData(compressionQuality: 0.9) {
+                        Task { await tl.sendImageData(data, filename: "IMG_\(Int(Date().timeIntervalSince1970)).jpg", mime: "image/jpeg") }
+                    }
+                }
+            }
+        )
         .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { res in
             if case .success(let urls) = res {
                 Task { for u in urls { await tl.sendFile(url: u) } }
@@ -123,7 +143,12 @@ struct ChatContent: View {
                     let type = item.supportedContentTypes.first
                     let ext = type?.preferredFilenameExtension ?? "jpg"
                     let mime = type?.preferredMIMEType ?? "image/jpeg"
-                    await tl.sendImageData(data, filename: "IMG_\(Int(Date().timeIntervalSince1970)).\(ext)", mime: mime)
+                    if !data.starts(with: [0x47, 0x49, 0x46]), let ui = UIImage(data: data) {
+                        let small = await Task.detached { ImageCompressor.downscaled(ui) }.value
+                        editTarget = EditTarget(image: small)        // edit first, then send
+                    } else {
+                        await tl.sendImageData(data, filename: "IMG_\(Int(Date().timeIntervalSince1970)).\(ext)", mime: mime)
+                    }
                 }
                 photoItem = nil
             }

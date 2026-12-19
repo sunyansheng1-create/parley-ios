@@ -44,6 +44,17 @@ enum VibrationMode: String, CaseIterable, Identifiable {
     }
 }
 
+enum MsgAlert: String, CaseIterable, Identifiable {
+    case sound, vibrate, off
+    var id: String { rawValue }
+    var title: String {
+        switch self { case .sound: return "提示音"; case .vibrate: return "震动"; case .off: return "静音" }
+    }
+    var icon: String {
+        switch self { case .sound: return "bell.fill"; case .vibrate: return "iphone.radiowaves.left.and.right"; case .off: return "bell.slash.fill" }
+    }
+}
+
 enum ThemeChoice: String, CaseIterable, Identifiable {
     case auto, system, light, dark
     var id: String { rawValue }
@@ -85,6 +96,7 @@ final class AppSettings: ObservableObject {
     }
     func refreshNight() { let n = Self.computeNight(); if n != isNight { isNight = n } }
     private var nightTimer: Timer?
+    @Published var msgAlert: MsgAlert { didSet { d.set(msgAlert.rawValue, forKey: "msgAlert") } }
     @Published var chatFontSize: Double { didSet { d.set(chatFontSize, forKey: "chatFontSize") } }
     @Published var showPreview: Bool { didSet { g.set(showPreview, forKey: "showPreview") } }
     @Published var notifySound: Bool { didSet { g.set(notifySound, forKey: "notifySound") } }
@@ -97,6 +109,7 @@ final class AppSettings: ObservableObject {
         vibration = VibrationMode(rawValue: d.string(forKey: "vibration") ?? "") ?? .continuous
         lowDataCalls = d.bool(forKey: "lowDataCalls")
         theme = ThemeChoice(rawValue: d.string(forKey: "theme") ?? "") ?? .auto
+        msgAlert = MsgAlert(rawValue: d.string(forKey: "msgAlert") ?? "") ?? .sound
         let fs = d.double(forKey: "chatFontSize")
         chatFontSize = fs == 0 ? 16 : fs
         showPreview = g.object(forKey: "showPreview") as? Bool ?? true
@@ -108,6 +121,20 @@ final class AppSettings: ObservableObject {
     }
 
     // MARK: ringtone preview
+    /// How messages arriving in an open chat are announced; each chat remembers its own choice.
+    func alert(for roomId: String) -> MsgAlert {
+        MsgAlert(rawValue: d.string(forKey: "msgAlert." + roomId) ?? "") ?? msgAlert
+    }
+    func setAlert(_ a: MsgAlert, for roomId: String) { d.set(a.rawValue, forKey: "msgAlert." + roomId) }
+
+    func playIncoming(roomId: String) {
+        switch alert(for: roomId) {
+        case .sound: playChime()
+        case .vibrate: AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+        case .off: break
+        }
+    }
+
     private var chimePlayer: AVAudioPlayer?
     /// The short new-message sound from the web chat room.
     func playChime() {

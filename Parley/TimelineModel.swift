@@ -161,7 +161,7 @@ final class TimelineModel: ObservableObject {
            CallManager.shared.phase == .idle {
             switch l.kind {
             case .system, .date, .readMarker, .undecrypted: break
-            default: AppSettings.shared.playChime()
+            default: AppSettings.shared.playIncoming(roomId: roomId)
             }
         }
         Task { await markRead() }

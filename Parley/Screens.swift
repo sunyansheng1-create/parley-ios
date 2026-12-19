@@ -103,6 +103,10 @@ struct SettingsView: View {
                 Section("通知") {
                     Toggle("显示消息内容预览", isOn: $settings.showPreview)
                     Toggle("消息提示音", isOn: $settings.notifySound)
+                    Picker("聊天窗口内收到消息", selection: $settings.msgAlert) {
+                        ForEach(MsgAlert.allCases) { Text($0.title).tag($0) }
+                    }
+                    Text("也可以在每个聊天右上角单独设置，并会记住。").font(.footnote).foregroundStyle(.secondary)
                     LabeledContent("系统通知权限", value: model.notificationAuth)
                     Button("打开系统通知设置") {
                         if let u = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(u) }

@@ -15,6 +15,7 @@ private final class RoomObserver: RoomDelegate, @unchecked Sendable {
     var onReconnected: (() -> Void)?
     var onDisconnect: (() -> Void)?
     var onQuality: ((Bool) -> Void)?
+    var onQualityLevel: ((ConnectionQuality) -> Void)?
 
     func roomIsReconnecting(_ room: Room) { onReconnecting?() }
     func roomDidReconnect(_ room: Room) { onReconnected?() }
@@ -22,6 +23,7 @@ private final class RoomObserver: RoomDelegate, @unchecked Sendable {
     func room(_ room: Room, participant: Participant, didUpdateConnectionQuality quality: ConnectionQuality) {
         guard participant is LocalParticipant else { return }
         onQuality?(quality == .poor || quality == .lost)
+        onQualityLevel?(quality)
     }
 }
 
@@ -102,6 +104,14 @@ final class CallManager: ObservableObject {
     private var join: (url: String, token: String)?
     private var room: Room?
     private var joining = false
+    // Adaptive audio compression (used when both ends run Parley).
+    enum AudioProfile: Int { case normal = 0, low, minimal }
+    private var peerIsParley = true
+    private var qualityLevel: ConnectionQuality = .good
+    @Published private(set) var profile: AudioProfile = .normal
+    private var betterSince: Date?
+    private var lastSwitch = Date.distantPast
+    private var adaptTask: Task<Void, Never>?
     private let observer = RoomObserver()
     private var audioActive = false
     private var activeSince: Date?
@@ -135,6 +145,7 @@ final class CallManager: ObservableObject {
         observer.onReconnected = { [weak self] in Task { @MainActor in self?.reconnecting = false } }
         observer.onDisconnect = { [weak self] in Task { @MainActor in self?.roomDropped() } }
         observer.onQuality = { [weak self] poor in Task { @MainActor in self?.localPoor = poor } }
+        observer.onQualityLevel = { [weak self] q in Task { @MainActor in self?.qualityLevel = q } }
 
         monitor.pathUpdateHandler = { [weak self] path in
             Task { @MainActor in self?.networkOK = path.status == .satisfied }
@@ -221,6 +232,7 @@ final class CallManager: ObservableObject {
                 return
             }
             begin(id: id, outgoing: true, peerId: userId, name: name)
+            peerIsParley = (r.json["push"] as? String) != "element"
             join = (url, token)
             let action = CXStartCallAction(call: callUUID, handle: CXHandle(type: .generic, value: userId))
             action.isVideo = false
@@ -403,6 +415,10 @@ final class CallManager: ObservableObject {
         mediaConnected = false
         reconnecting = false
         localPoor = false
+        peerIsParley = true
+        qualityLevel = .good
+        profile = AppSettings.shared.lowDataCalls ? .low : .normal
+        betterSince = nil
         muted = false
         speaker = false
         duration = 0
@@ -446,9 +462,8 @@ final class CallManager: ObservableObject {
 
     private func connect(url: String, token: String, attempt: Int) async {
         AudioManager.shared.audioSession.isAutomaticConfigurationEnabled = false
-        let bitrate = AppSettings.shared.lowDataCalls ? 12_000 : 24_000
         let options = RoomOptions(
-            defaultAudioPublishOptions: AudioPublishOptions(encoding: AudioEncoding(maxBitrate: bitrate), dtx: true, red: true),
+            defaultAudioPublishOptions: publishOptions(for: profile),
             singlePeerConnection: false)
         let r = Room(delegate: observer, roomOptions: options)
         room = r
@@ -461,6 +476,7 @@ final class CallManager: ObservableObject {
             mediaConnected = true
             reconnecting = false
             if activeSince == nil { activeSince = Date() }
+            startAdapt()
         } catch {
             room = nil
             joining = false
@@ -475,6 +491,66 @@ final class CallManager: ObservableObject {
                 alertMessage = "语音通道连接失败，请检查网络"
                 hangUp()
             }
+        }
+    }
+
+    // MARK: - Adaptive audio compression
+
+    /// Opus bitrate per profile. Parley <-> Parley can safely go much lower: Opus stays intelligible
+    /// at 10 kbps and RED + DTX hide loss and save bandwidth. Calls with Element keep conservative rates.
+    private func bitrate(for p: AudioProfile) -> Int {
+        if peerIsParley {
+            switch p { case .normal: return 20_000; case .low: return 10_000; case .minimal: return 6_000 }
+        }
+        switch p { case .normal: return 24_000; case .low: return 12_000; case .minimal: return 8_000 }
+    }
+
+    private func publishOptions(for p: AudioProfile) -> AudioPublishOptions {
+        AudioPublishOptions(encoding: AudioEncoding(maxBitrate: bitrate(for: p)), dtx: true, red: true)
+    }
+
+    private func startAdapt() {
+        adaptTask?.cancel()
+        adaptTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                await self?.adaptTick()
+            }
+        }
+    }
+
+    private func adaptTick() async {
+        guard room != nil, mediaConnected, !muted else { return }
+        let best: AudioProfile = AppSettings.shared.lowDataCalls ? .low : .normal
+        var desired: AudioProfile = best
+        if reconnecting || qualityLevel == .lost { desired = .minimal }
+        else if qualityLevel == .poor || !networkOK { desired = AudioProfile(rawValue: max(best.rawValue, AudioProfile.low.rawValue)) ?? .low }
+        let now = Date()
+        if desired.rawValue > profile.rawValue {                 // worse: react quickly
+            betterSince = nil
+            if now.timeIntervalSince(lastSwitch) > 3 { await switchProfile(desired) }
+        } else if desired.rawValue < profile.rawValue {          // better: be patient, one step at a time
+            if betterSince == nil { betterSince = now }
+            if let b = betterSince, now.timeIntervalSince(b) > 12 {
+                betterSince = nil
+                await switchProfile(AudioProfile(rawValue: profile.rawValue - 1) ?? .normal)
+            }
+        } else {
+            betterSince = nil
+        }
+    }
+
+    private func switchProfile(_ p: AudioProfile) async {
+        guard let r = room, !muted else { return }
+        profile = p
+        lastSwitch = Date()
+        do {
+            if let pub = r.localParticipant.getTrackPublication(source: .microphone) as? LocalTrackPublication {
+                try await r.localParticipant.unpublish(publication: pub)
+            }
+            _ = try await r.localParticipant.setMicrophone(enabled: true, publishOptions: publishOptions(for: p))
+        } catch {
+            // keep going with whatever is published; the next tick will retry
         }
     }
 
@@ -579,6 +655,7 @@ final class CallManager: ObservableObject {
     private func teardown(message: String?) {
         pingTask?.cancel(); pingTask = nil
         tickTask?.cancel(); tickTask = nil
+        adaptTask?.cancel(); adaptTask = nil
         stopRingback()
         stopVibration()
         stopInAppRing()
@@ -721,7 +798,10 @@ final class CallManager: ObservableObject {
     var warning: String? {
         guard phase == .active || phase == .outgoing else { return nil }
         if reconnecting { return "正在重新连接，请稍候…" }
-        if localPoor || !networkOK { return "你的网络不稳定，正在尽力保持通话" }
+        if localPoor || !networkOK {
+            return profile == .normal ? "你的网络不稳定，正在尽力保持通话"
+                : "网络较差，已自动压缩音质（\(bitrate(for: profile) / 1000) kbps）以保持通话流畅"
+        }
         return nil
     }
 }
