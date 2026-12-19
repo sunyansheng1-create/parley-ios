@@ -545,7 +545,7 @@ final class CallManager: ObservableObject {
         profile = p
         lastSwitch = Date()
         do {
-            if let pub = r.localParticipant.getTrackPublication(source: .microphone) as? LocalTrackPublication {
+            if let pub = r.localParticipant.localAudioTracks.first(where: { $0.source == .microphone }) {
                 try await r.localParticipant.unpublish(publication: pub)
             }
             _ = try await r.localParticipant.setMicrophone(enabled: true, publishOptions: publishOptions(for: p))
