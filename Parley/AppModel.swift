@@ -60,6 +60,7 @@ final class AppModel: ObservableObject {
     @Published var displayName: String = ""
     @Published var avatarUrl: String?
     @Published var pushStatus: String = ""
+    @Published var ignored: [String] = []
 
     private(set) var client: Client?
     private var syncService: SyncService?
@@ -383,6 +384,62 @@ final class AppModel: ObservableObject {
     func declineInvite(roomId: String) async {
         guard let r = room(id: roomId) else { return }
         try? await r.leave()
+    }
+
+    // MARK: - Safety: block / delete account
+
+    func loadIgnored() async {
+        ignored = ((try? await client?.ignoredUsers()) ?? []).sorted()
+    }
+
+    func blockUser(_ id: String) async -> Bool {
+        guard let c = client, id != userId else { return false }
+        do { try await c.ignoreUser(userId: id) } catch { return false }
+        await loadIgnored()
+        return true
+    }
+
+    func unblockUser(_ id: String) async {
+        try? await client?.unignoreUser(userId: id)
+        await loadIgnored()
+    }
+
+    /// Permanently deactivate the account on the server (password re-check via the Matrix
+    /// user-interactive auth flow), then wipe the local session. Returns an error message or nil.
+    func deleteAccount(password: String) async -> String? {
+        guard let c = client, let session = try? c.session() else { return "尚未登录" }
+        let url = URL(string: Config.homeserver + "/_matrix/client/v3/account/deactivate")!
+        func post(_ body: [String: Any]) async throws -> (Int, [String: Any]) {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 30
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("Bearer " + session.accessToken, forHTTPHeaderField: "Authorization")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+            return ((resp as? HTTPURLResponse)?.statusCode ?? 0, json)
+        }
+        do {
+            var (status, json) = try await post(["erase": true])
+            if status == 401, let sid = json["session"] as? String {
+                let auth: [String: Any] = [
+                    "type": "m.login.password",
+                    "identifier": ["type": "m.id.user", "user": Config.shortName(userId)],
+                    "password": password,
+                    "session": sid,
+                ]
+                (status, json) = try await post(["erase": true, "auth": auth])
+            }
+            if status == 200 {
+                await logout()
+                return nil
+            }
+            if status == 401 || status == 403 { return "密码不正确" }
+            return "删除失败（\(status)），请稍后再试或联系 cert@hkkaifu.com"
+        } catch {
+            return "网络错误：\(error.localizedDescription)"
+        }
     }
 
     func leaveRoom(roomId: String) async {

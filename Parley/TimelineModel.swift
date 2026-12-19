@@ -363,6 +363,26 @@ final class TimelineModel: ObservableObject {
         }
     }
 
+    /// Report one message to the server administrators.
+    func report(_ item: ChatItem, reason: String) async {
+        guard let eid = item.eventId else { return }
+        do {
+            try await room.reportContent(eventId: eid, score: nil, reason: reason)
+            self.error = "已举报。我们会在 24 小时内核查并处理。你也可以拉黑对方，不再收到其消息。"
+        } catch {
+            self.error = "举报失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// Report the person in a one-to-one chat: sends their latest message to the administrators.
+    func reportPeer(reason: String) async {
+        guard let last = items.last(where: { !$0.isOwn && $0.eventId != nil }) else {
+            self.error = "对方还没有发过消息，无法举报。如要避免打扰，请直接拉黑对方。"
+            return
+        }
+        await report(last, reason: "对方（聊天对象）：" + reason)
+    }
+
     func toggleReaction(_ item: ChatItem, key: String) async {
         guard let id = item.eventOrTx, let tl = timeline else { return }
         _ = try? await tl.toggleReaction(itemId: id, key: key)

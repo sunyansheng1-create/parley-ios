@@ -32,12 +32,26 @@ struct RootView: View {
 
 // MARK: - Login
 
+struct CheckboxStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: configuration.isOn ? "checkmark.square.fill" : "square")
+                .foregroundStyle(configuration.isOn ? Color.accentColor : .secondary)
+                .font(.title3)
+                .onTapGesture { configuration.isOn.toggle() }
+            configuration.label
+            Spacer(minLength: 0)
+        }
+    }
+}
+
 struct LoginView: View {
     @EnvironmentObject var model: AppModel
     @State private var username = ""
     @State private var password = ""
     @State private var confirm = ""
     @State private var registering = false
+    @State private var agreed = false
 
     private var nameOK: Bool {
         let n = username.trimmingCharacters(in: .whitespaces).lowercased()
@@ -45,7 +59,7 @@ struct LoginView: View {
     }
     private var canSubmit: Bool {
         if model.isBusy || username.isEmpty || password.isEmpty { return false }
-        if registering { return nameOK && password.count >= 8 && password == confirm }
+        if registering { return agreed && nameOK && password.count >= 8 && password == confirm }
         return true
     }
     private var hint: String? {
@@ -64,7 +78,7 @@ struct LoginView: View {
                     .font(.system(size: 64))
                     .foregroundStyle(.tint)
                 Text("Parley").font(.largeTitle.bold())
-                Text(registering ? "创建新账号" : "内部沟通").foregroundStyle(.secondary)
+                Text(registering ? "创建新账号" : "即时沟通").foregroundStyle(.secondary)
                 VStack(spacing: 12) {
                     TextField(registering ? "用户名（好友用它来找你）" : "用户名", text: $username)
                         .textInputAutocapitalization(.never)
@@ -79,6 +93,13 @@ struct LoginView: View {
                             .textContentType(.newPassword)
                             .padding().background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
                     }
+                }
+                if registering {
+                    Toggle(isOn: $agreed) {
+                        Text("我已阅读并同意[《用户协议》](https://im.koifortune.top/terms.html)和[《隐私政策》](https://im.koifortune.top/privacy.html)，承诺不发布违法、骚扰或低俗内容。")
+                            .font(.footnote)
+                    }
+                    .toggleStyle(CheckboxStyle())
                 }
                 if let h = hint {
                     Text(h).font(.footnote).foregroundStyle(.orange).multilineTextAlignment(.center)

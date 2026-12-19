@@ -95,6 +95,7 @@ struct SettingsView: View {
     @State private var note: String?
     @State private var testing = false
     @State private var testResult: String?
+    @State private var showDelete = false
 
     var body: some View {
         NavigationStack {
@@ -141,6 +142,12 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                Section("安全与隐私") {
+                    NavigationLink("已拉黑的用户") { BlockedUsersView() }
+                    Link("用户协议", destination: Legal.terms)
+                    Link("隐私政策", destination: Legal.privacy)
+                    Link("联系我们 / 技术支持", destination: Legal.support)
+                }
                 Section("存储") {
                     Button("清除图片缓存") { MediaCache.shared.clear(); note = "已清除缓存" }
                 }
@@ -166,6 +173,9 @@ struct SettingsView: View {
                     }
                 }
                 Section {
+                    Button("删除账号", role: .destructive) { showDelete = true }
+                } footer: { Text("永久删除账号及数据，无法恢复。") }
+                Section {
                     Button("退出登录", role: .destructive) {
                         Task { await model.logout(); dismiss() }
                     }
@@ -174,6 +184,7 @@ struct SettingsView: View {
                     LabeledContent("版本", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
                 }
             }
+            .sheet(isPresented: $showDelete) { DeleteAccountView() }
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
