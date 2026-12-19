@@ -194,14 +194,14 @@ final class CallManager: ObservableObject {
                    completion: {})
     }
 
-    private func makeConfig(silent: Bool = false) -> CXProviderConfiguration {
+    private func makeConfig(silent: Bool = false, caller: String = "") -> CXProviderConfiguration {
         let c = CXProviderConfiguration()
         c.supportsVideo = false
         c.maximumCallGroups = 1
         c.maximumCallsPerCallGroup = 1
         c.supportedHandleTypes = [.generic]
         c.includesCallsInRecents = false   // cancel/busy pushes show a throw-away call; keep Recents clean
-        c.ringtoneSound = silent ? RingtoneChoice.silent.fileName : AppSettings.shared.ringtone.fileName
+        c.ringtoneSound = silent ? RingtoneChoice.silent.fileName : AppSettings.shared.callRingtone(for: caller).fileName
         return c
     }
 
@@ -281,7 +281,8 @@ final class CallManager: ObservableObject {
         let id = payload["call_id"] as? String ?? ""
         let uuid = Self.uuid(from: id) ?? UUID()
         let callerId = payload["caller_id"] as? String ?? ""
-        let name = (payload["caller_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? Config.shortName(callerId)
+        let name = AppSettings.shared.nickname(for: callerId)
+            ?? (payload["caller_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? Config.shortName(callerId)
 
         // iOS requires EVERY VoIP push to be answered with a reported incoming call; skipping one
         // (even a cancel) gets the app throttled and later calls stop ringing. So cancel / busy /
@@ -304,7 +305,7 @@ final class CallManager: ObservableObject {
         }
         // App on screen: ring ourselves (loud, ignores the silent switch) and keep CallKit quiet.
         let foreground = UIApplication.shared.applicationState == .active
-        provider?.configuration = makeConfig(silent: foreground)
+        provider?.configuration = makeConfig(silent: foreground, caller: callerId)
         let update = CXCallUpdate()
         update.remoteHandle = CXHandle(type: .generic, value: callerId.isEmpty ? name : callerId)
         update.localizedCallerName = name
@@ -728,7 +729,7 @@ final class CallManager: ObservableObject {
 
     private func startInAppRing() {
         stopInAppRing()
-        let tone = AppSettings.shared.ringtone
+        let tone = AppSettings.shared.callRingtone(for: peerId)
         guard tone != .silent,
               let url = Bundle.main.url(forResource: "ring_\(tone.rawValue)", withExtension: "wav") else { return }
         let s = AVAudioSession.sharedInstance()

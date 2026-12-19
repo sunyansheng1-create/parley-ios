@@ -121,6 +121,27 @@ final class AppSettings: ObservableObject {
     }
 
     // MARK: ringtone preview
+    // MARK: per-contact personalisation (kept on this device)
+    @Published private(set) var contactRev = 0
+    func nickname(for userId: String) -> String? {
+        let n = d.string(forKey: "contact.nick." + userId)?.trimmingCharacters(in: .whitespaces)
+        return (n?.isEmpty ?? true) ? nil : n
+    }
+    func setNickname(_ n: String, for userId: String) {
+        d.set(n.trimmingCharacters(in: .whitespaces), forKey: "contact.nick." + userId); contactRev += 1
+    }
+    /// nil = follow the global ringtone
+    func contactRingtone(for userId: String) -> RingtoneChoice? {
+        d.string(forKey: "contact.ring." + userId).flatMap(RingtoneChoice.init(rawValue:))
+    }
+    func setContactRingtone(_ r: RingtoneChoice?, for userId: String) {
+        if let r { d.set(r.rawValue, forKey: "contact.ring." + userId) } else { d.removeObject(forKey: "contact.ring." + userId) }
+        contactRev += 1
+    }
+    func callRingtone(for userId: String) -> RingtoneChoice { contactRingtone(for: userId) ?? ringtone }
+    func hasChatAlert(for roomId: String) -> Bool { d.string(forKey: "msgAlert." + roomId) != nil }
+    func clearAlert(for roomId: String) { d.removeObject(forKey: "msgAlert." + roomId); contactRev += 1 }
+
     /// How messages arriving in an open chat are announced; each chat remembers its own choice.
     func alert(for roomId: String) -> MsgAlert {
         MsgAlert(rawValue: d.string(forKey: "msgAlert." + roomId) ?? "") ?? msgAlert

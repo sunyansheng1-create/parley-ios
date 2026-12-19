@@ -32,8 +32,7 @@ struct ChatContent: View {
     @State private var scrollTarget: String?
     @State private var highlightId: String?
     @State private var showSearch = false
-    @State private var reportPeer = false
-    @State private var blockPeer = false
+    @State private var profileTarget: ProfileTarget?
     @StateObject private var recorder = VoiceRecorder()
     @ObservedObject private var voicePlayer = VoicePlayer.shared
     let room: Room
@@ -53,7 +52,12 @@ struct ChatContent: View {
                         ForEach(tl.items) { item in
                             ItemView(item: item, tl: tl,
                                      onReply: { tl.editing = nil; tl.replyTo = $0; focused = true },
-                                     onEdit: { startEdit($0) })
+                                     onEdit: { startEdit($0) },
+                                     onProfile: { i in
+                                         guard !i.isOwn, !i.sender.isEmpty else { return }
+                                         profileTarget = ProfileTarget(userId: i.sender, name: i.senderName,
+                                                                       isDirectPeer: tl.isDirect)
+                                     })
                                 .background(highlightId == item.id ? Color.yellow.opacity(0.3) : Color.clear)
                                 .id(item.id)
                         }
@@ -127,7 +131,7 @@ struct ChatContent: View {
                     .transition(.move(edge: .bottom))
             }
         }
-        .navigationTitle(tl.title)
+        .navigationTitle(displayTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -143,38 +147,26 @@ struct ChatContent: View {
                 } label: { Image(systemName: alertMode.icon) }
                 if tl.isDirect, let peer = tl.peerUserId {
                     Button {
-                        Task { await call.startCall(to: peer, name: tl.peerName, roomId: tl.roomId) }
+                        Task { await call.startCall(to: peer, name: displayTitle, roomId: tl.roomId) }
                     } label: { Image(systemName: "phone") }
                 } else if !tl.isDirect {
                     Button { showGroupInfo = true } label: { Image(systemName: "person.crop.circle.badge.plus") }
                 }
                 Menu {
                     Button { showSearch = true } label: { Label("搜索聊天记录", systemImage: "magnifyingglass") }
-                    if tl.isDirect {
-                        Button(role: .destructive) { reportPeer = true } label: { Label("举报对方", systemImage: "exclamationmark.bubble") }
-                        Button(role: .destructive) { blockPeer = true } label: { Label("拉黑对方", systemImage: "hand.raised") }
+                    if tl.isDirect, let peer = tl.peerUserId {
+                        Button {
+                            profileTarget = ProfileTarget(userId: peer, name: tl.peerName, isDirectPeer: true)
+                        } label: { Label("对方资料与个性设置", systemImage: "person.crop.circle") }
                     }
                 } label: { Image(systemName: "ellipsis.circle") }
             }
         }
-        .confirmationDialog("举报 \(tl.peerName)", isPresented: $reportPeer, titleVisibility: .visible) {
-            ForEach(Legal.reportReasons, id: \.self) { r in
-                Button(r, role: .destructive) { Task { await tl.reportPeer(reason: r) } }
-            }
-            Button("取消", role: .cancel) {}
-        } message: { Text("请选择举报原因") }
-        .alert("拉黑 \(tl.peerName)？", isPresented: $blockPeer) {
-            Button("取消", role: .cancel) {}
-            Button("拉黑并删除会话", role: .destructive) {
-                Task {
-                    guard let peer = tl.peerUserId else { return }
-                    if await model.blockUser(peer) {
-                        await model.leaveRoom(roomId: tl.roomId)
-                        dismissChat()
-                    } else { tl.error = "拉黑失败，请稍后再试" }
-                }
-            }
-        } message: { Text("对方将不能再联系你，这个会话也会被删除。可在 设置 → 已拉黑的用户 中解除。") }
+        .sheet(item: $profileTarget) { t in
+            ContactInfoView(tl: tl, target: t,
+                            onSearch: { showSearch = true },
+                            onBlocked: { dismissChat() })
+        }
         .sheet(isPresented: $showSearch) {
             ChatSearchView(tl: tl) { id in scrollTarget = id }
         }
@@ -290,6 +282,12 @@ struct ChatContent: View {
         .padding(.horizontal, 6).padding(.vertical, 6)
     }
 
+    private var displayTitle: String {
+        _ = settings.contactRev
+        if tl.isDirect, let p = tl.peerUserId, let n = settings.nickname(for: p) { return n }
+        return tl.title
+    }
+
     private func syncActive() {
         ActiveChat.roomId = tl.roomId
         ActiveChat.title = tl.isDirect ? tl.peerName : tl.title
@@ -382,7 +380,7 @@ struct ChatContent: View {
             if tl.isDirect, let peer = tl.peerUserId {
                 Button {
                     showPlus = false
-                    Task { await call.startCall(to: peer, name: tl.peerName, roomId: tl.roomId) }
+                    Task { await call.startCall(to: peer, name: displayTitle, roomId: tl.roomId) }
                 } label: { PlusCell(icon: "phone.fill", title: "语音通话", color: .teal) }
             }
         }
@@ -434,12 +432,10 @@ struct ItemView: View {
     @ObservedObject var tl: TimelineModel
     var onReply: (ChatItem) -> Void
     var onEdit: (ChatItem) -> Void
+    var onProfile: (ChatItem) -> Void = { _ in }
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var voice = VoicePlayer.shared
     @Environment(\.openURL) private var openURL
-    @EnvironmentObject var model: AppModel
-    @State private var reporting = false
-    @State private var blocking = false
 
     private static let quick = ["👍", "❤️", "😂", "😮", "😢", "🙏"]
 
@@ -463,7 +459,11 @@ struct ItemView: View {
             if item.isOwn { Spacer(minLength: 48) }
             VStack(alignment: item.isOwn ? .trailing : .leading, spacing: 2) {
                 if !item.isOwn {
-                    Text(item.senderName).font(.caption).foregroundStyle(.secondary)
+                    Button { onProfile(item) } label: {
+                        Text(AppSettings.shared.nickname(for: item.sender) ?? item.senderName)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
                 }
                 VStack(alignment: .leading, spacing: 6) {
                     if let r = item.reply {
@@ -512,21 +512,6 @@ struct ItemView: View {
             }
             if !item.isOwn { Spacer(minLength: 48) }
         }
-        .confirmationDialog("举报这条消息", isPresented: $reporting, titleVisibility: .visible) {
-            ForEach(Legal.reportReasons, id: \.self) { r in
-                Button(r, role: .destructive) { Task { await tl.report(item, reason: r) } }
-            }
-            Button("取消", role: .cancel) {}
-        } message: { Text("请选择举报原因") }
-        .alert("拉黑 \(item.senderName)？", isPresented: $blocking) {
-            Button("取消", role: .cancel) {}
-            Button("拉黑", role: .destructive) {
-                Task {
-                    tl.error = await model.blockUser(item.sender)
-                        ? "已拉黑，不会再收到对方的消息。可在 设置 → 已拉黑的用户 中解除。" : "拉黑失败，请稍后再试"
-                }
-            }
-        } message: { Text("对方的消息将不再显示，也不能再联系你。") }
     }
 
     @ViewBuilder private var menu: some View {
@@ -565,10 +550,6 @@ struct ItemView: View {
             Button { Task { await tl.share(source: src, name: name, mime: mime) } } label: {
                 Label("分享 / 存储到文件", systemImage: "square.and.arrow.up")
             }
-        }
-        if !item.isOwn, item.eventId != nil {
-            Button(role: .destructive) { reporting = true } label: { Label("举报", systemImage: "exclamationmark.bubble") }
-            Button(role: .destructive) { blocking = true } label: { Label("拉黑 \(item.senderName)", systemImage: "hand.raised") }
         }
         if item.isOwn {
             Button(role: .destructive) { Task { await tl.redact(item) } } label: {

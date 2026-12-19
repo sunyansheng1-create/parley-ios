@@ -214,13 +214,19 @@ struct RoomListView: View {
 
 struct RoomRow: View {
     let room: RoomSummary
+    @ObservedObject private var settings = AppSettings.shared
+    private var title: String {
+        _ = settings.contactRev
+        if room.isDirect, let n = room.heroIds.compactMap({ settings.nickname(for: $0) }).first { return n }
+        return room.name
+    }
     var body: some View {
         HStack(spacing: 12) {
             AvatarView(url: room.avatarUrl, name: room.name, size: 48)
             VStack(alignment: .leading, spacing: 3) {
                 HStack {
                     if room.isFavourite { Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.secondary) }
-                    Text(room.name).font(.headline).lineLimit(1)
+                    Text(title).font(.headline).lineLimit(1)
                     if room.isMuted { Image(systemName: "bell.slash.fill").font(.caption2).foregroundStyle(.secondary) }
                     Spacer()
                     if let t = room.timestamp {

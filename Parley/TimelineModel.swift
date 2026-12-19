@@ -388,13 +388,13 @@ final class TimelineModel: ObservableObject {
         }
     }
 
-    /// Report the person in a one-to-one chat: sends their latest message to the administrators.
-    func reportPeer(reason: String) async {
-        guard let last = items.last(where: { !$0.isOwn && $0.eventId != nil }) else {
-            self.error = "对方还没有发过消息，无法举报。如要避免打扰，请直接拉黑对方。"
+    /// Report a person: sends their latest message in this chat to the administrators.
+    func reportUser(_ userId: String, reason: String) async {
+        guard let last = items.last(where: { $0.sender == userId && !$0.isOwn && $0.eventId != nil }) else {
+            self.error = "目前加载的消息里没有对方发的内容，无法举报。如要避免打扰，请直接拉黑对方。"
             return
         }
-        await report(last, reason: "对方（聊天对象）：" + reason)
+        await report(last, reason: "用户举报：" + reason)
     }
 
     func toggleReaction(_ item: ChatItem, key: String) async {
