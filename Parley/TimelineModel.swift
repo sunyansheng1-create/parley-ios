@@ -367,7 +367,7 @@ final class TimelineModel: ObservableObject {
     func report(_ item: ChatItem, reason: String) async {
         guard let eid = item.eventId else { return }
         do {
-            try await room.reportContent(eventId: eid, score: nil, reason: reason)
+            try await room.reportContent(eventId: eid, reason: reason)
             self.error = "已举报。我们会在 24 小时内核查并处理。你也可以拉黑对方，不再收到其消息。"
         } catch {
             self.error = "举报失败：\(error.localizedDescription)"
