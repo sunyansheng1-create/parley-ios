@@ -83,6 +83,20 @@ final class TimelineModel: ObservableObject {
     private var paginating = false
     private var loaded = false
     private var reachedStart = false
+    @Published var loadingHistory = false
+    var historyComplete: Bool { reachedStart }
+
+    /// Page back through the whole conversation (bounded) so that search can see old messages.
+    func loadAllHistory() async {
+        guard !loadingHistory else { return }
+        loadingHistory = true
+        defer { loadingHistory = false }
+        var pages = 0
+        while !reachedStart && pages < 60 {
+            await loadMore()
+            pages += 1
+        }
+    }
 
     init(room: Room, client: Client) {
         self.room = room

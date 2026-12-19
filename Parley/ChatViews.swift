@@ -27,6 +27,11 @@ struct ChatContent: View {
     @State private var editTarget: EditTarget?
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismissChat
+    @State private var atBottom = true
+    @State private var newCount = 0
+    @State private var scrollTarget: String?
+    @State private var highlightId: String?
+    @State private var showSearch = false
     @State private var reportPeer = false
     @State private var blockPeer = false
     @StateObject private var recorder = VoiceRecorder()
@@ -49,14 +54,54 @@ struct ChatContent: View {
                             ItemView(item: item, tl: tl,
                                      onReply: { tl.editing = nil; tl.replyTo = $0; focused = true },
                                      onEdit: { startEdit($0) })
+                                .background(highlightId == item.id ? Color.yellow.opacity(0.3) : Color.clear)
                                 .id(item.id)
                         }
+                        Color.clear.frame(height: 1)
+                            .id("bottom-sentinel")
+                            .onAppear { atBottom = true; newCount = 0 }
+                            .onDisappear { atBottom = false }
                     }
                     .padding(.horizontal, 10)
                 }
                 .onChange(of: tl.items.last?.id) { id in
-                    if let id { withAnimation { proxy.scrollTo(id, anchor: .bottom) } }
+                    guard let id, let last = tl.items.last else { return }
+                    if atBottom || last.isOwn {
+                        withAnimation { proxy.scrollTo(id, anchor: .bottom) }
+                    } else if !last.isOwn {
+                        switch last.kind {
+                        case .system, .date, .readMarker, .undecrypted: break
+                        default: newCount += 1
+                        }
+                    }
                 }
+                .onChange(of: scrollTarget) { t in
+                    guard let t else { return }
+                    withAnimation { proxy.scrollTo(t, anchor: .center) }
+                    highlightId = t
+                    scrollTarget = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { if highlightId == t { highlightId = nil } }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if !atBottom {
+                        Button {
+                            if let last = tl.items.last { withAnimation { proxy.scrollTo(last.id, anchor: .bottom) } }
+                            newCount = 0
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "chevron.down")
+                                if newCount > 0 { Text("\(newCount) 条新消息").font(.footnote.bold()) }
+                            }
+                            .padding(.horizontal, newCount > 0 ? 14 : 11).padding(.vertical, 9)
+                            .background(newCount > 0 ? Color.accentColor : Color(.secondarySystemBackground), in: Capsule())
+                            .foregroundStyle(newCount > 0 ? Color.white : Color.primary)
+                            .shadow(radius: 3, y: 1)
+                        }
+                        .padding(12)
+                        .transition(.scale.combined(with: .opacity))
+                    }
+                }
+                .animation(.easeOut(duration: 0.15), value: atBottom)
                 .scrollDismissesKeyboard(.interactively)
                 .onTapGesture { focused = false; showEmoji = false; showPlus = false }
             }
@@ -100,13 +145,16 @@ struct ChatContent: View {
                     Button {
                         Task { await call.startCall(to: peer, name: tl.peerName, roomId: tl.roomId) }
                     } label: { Image(systemName: "phone") }
-                    Menu {
-                        Button(role: .destructive) { reportPeer = true } label: { Label("举报对方", systemImage: "exclamationmark.bubble") }
-                        Button(role: .destructive) { blockPeer = true } label: { Label("拉黑对方", systemImage: "hand.raised") }
-                    } label: { Image(systemName: "ellipsis.circle") }
                 } else if !tl.isDirect {
                     Button { showGroupInfo = true } label: { Image(systemName: "person.crop.circle.badge.plus") }
                 }
+                Menu {
+                    Button { showSearch = true } label: { Label("搜索聊天记录", systemImage: "magnifyingglass") }
+                    if tl.isDirect {
+                        Button(role: .destructive) { reportPeer = true } label: { Label("举报对方", systemImage: "exclamationmark.bubble") }
+                        Button(role: .destructive) { blockPeer = true } label: { Label("拉黑对方", systemImage: "hand.raised") }
+                    }
+                } label: { Image(systemName: "ellipsis.circle") }
             }
         }
         .confirmationDialog("举报 \(tl.peerName)", isPresented: $reportPeer, titleVisibility: .visible) {
@@ -127,6 +175,9 @@ struct ChatContent: View {
                 }
             }
         } message: { Text("对方将不能再联系你，这个会话也会被删除。可在 设置 → 已拉黑的用户 中解除。") }
+        .sheet(isPresented: $showSearch) {
+            ChatSearchView(tl: tl) { id in scrollTarget = id }
+        }
         .sheet(isPresented: $showGroupInfo) { GroupInfoView(room: room, title: tl.title) }
         .overlay { if recorder.isRecording { recordingHUD } }
         .task { await tl.start() }
