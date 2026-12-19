@@ -632,6 +632,23 @@ final class TimelineModel: ObservableObject {
         }
     }
 
+    func copyImage(source: MediaSource, name: String) async {
+        downloading = true
+        defer { downloading = false }
+        do {
+            let (url, h) = try await mediaFile(source: source, name: name, mime: "image/jpeg")
+            fileHandle = h
+            if let img = UIImage(contentsOfFile: url.path) {
+                UIPasteboard.general.image = img
+                self.error = "图片已复制"
+            } else {
+                self.error = "无法复制这张图片"
+            }
+        } catch {
+            self.error = "下载失败：\(error.localizedDescription)"
+        }
+    }
+
     func saveImageToPhotos(source: MediaSource, name: String) async {
         downloading = true
         defer { downloading = false }

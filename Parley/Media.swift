@@ -167,7 +167,10 @@ final class VoiceRecorder: NSObject, ObservableObject {
         isRecording = false; level = 0
         rec = nil
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        guard keep, let u = url else { return nil }
+        guard keep, let u = url else {
+            if let u = url { try? FileManager.default.removeItem(at: u.deletingLastPathComponent()) }   // cancelled take
+            return nil
+        }
         // Downsample to at most 64 bars, values 0...1.
         let bars = 64
         var wave: [Float] = []

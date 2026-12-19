@@ -8,6 +8,7 @@ passes through this process.
 import json
 import logging
 import os
+import re
 import threading
 import time
 
@@ -25,7 +26,10 @@ log = logging.getLogger("parley-gateway")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 app = Flask(__name__)
-_client = httpx.Client(http2=True, timeout=10.0)
+app.config["MAX_CONTENT_LENGTH"] = 64 * 1024          # a push notification is tiny; refuse anything bigger
+PUSHKEY_RE = re.compile(r"^[0-9A-Fa-f]{32,200}$")
+_client = httpx.Client(http2=True, timeout=httpx.Timeout(10.0, connect=5.0),
+                       limits=httpx.Limits(max_keepalive_connections=8, keepalive_expiry=300))
 _lock = threading.Lock()
 _token = {"jwt": None, "iat": 0}
 _key = open(KEY_PATH).read()
@@ -42,18 +46,25 @@ def provider_token() -> str:
         return _token["jwt"]
 
 
-def send_apns(pushkey: str, env: str, payload: dict, prio_high: bool) -> tuple:
-    r = _client.post(
-        f"{HOSTS[env]}/3/device/{pushkey}",
-        content=json.dumps(payload),
-        headers={
-            "authorization": f"bearer {provider_token()}",
-            "apns-topic": TOPIC,
-            "apns-push-type": "alert",
-            "apns-priority": "10" if prio_high else "5",
-            "apns-expiration": str(int(time.time()) + 3600),
-        },
-    )
+def send_apns(pushkey: str, env: str, payload: dict, prio_high: bool, collapse_id: str = "") -> tuple:
+    headers = {
+        "authorization": f"bearer {provider_token()}",
+        "apns-topic": TOPIC,
+        "apns-push-type": "alert",
+        "apns-priority": "10" if prio_high else "5",
+        "apns-expiration": str(int(time.time()) + 3600),
+    }
+    if collapse_id and len(collapse_id.encode()) <= 64:
+        headers["apns-collapse-id"] = collapse_id      # a retried notify for the same event replaces, never duplicates
+    body = json.dumps(payload)
+    for attempt in (1, 2):
+        try:
+            r = _client.post(f"{HOSTS[env]}/3/device/{pushkey}", content=body, headers=headers)
+            break
+        except httpx.TransportError:
+            if attempt == 2:
+                raise
+            time.sleep(0.3)          # stale keep-alive connection etc.: one quick retry
     reason = ""
     if r.status_code != 200:
         try:
@@ -72,6 +83,8 @@ def health():
 def notify():
     body = request.get_json(force=True, silent=True) or {}
     n = body.get("notification") or {}
+    if not isinstance(n, dict):
+        return jsonify({"rejected": []})
     log.info("notify keys=%s room=%s event=%s", sorted(n.keys()), bool(n.get("room_id")), bool(n.get("event_id")))
     rejected = []
     counts = n.get("counts") or {}
@@ -84,17 +97,25 @@ def notify():
         "room_id": n.get("room_id"),
         "event_id": n.get("event_id"),
     }
-    if "unread" in counts:
+    if isinstance(counts, dict) and isinstance(counts.get("unread"), int):
         payload["aps"]["badge"] = counts["unread"]
-    for d in n.get("devices") or []:
-        pushkey = d.get("pushkey", "")
-        app_id = d.get("app_id", "")
+    devices = [d for d in (n.get("devices") or []) if isinstance(d, dict)][:20]
+    failed = 0
+    for d in devices:
+        pushkey = str(d.get("pushkey", ""))
+        app_id = str(d.get("app_id", ""))
+        if not PUSHKEY_RE.match(pushkey):
+            log.info("reject malformed pushkey")
+            rejected.append(pushkey)
+            continue
         env = "sandbox" if app_id.endswith(".dev") else "production"
         try:
-            status, reason = send_apns(pushkey, env, payload, n.get("prio", "high") != "low")
-        except Exception as e:  # network trouble: let the homeserver retry later
+            status, reason = send_apns(pushkey, env, payload, n.get("prio", "high") != "low",
+                                       str(n.get("event_id") or ""))
+        except Exception as e:  # network trouble on this device: keep serving the others
             log.warning("apns error for %s…: %s", pushkey[:8], e)
-            return jsonify({"error": "apns unreachable"}), 502
+            failed += 1
+            continue
         if status == 200:
             log.info("sent %s… (%s)", pushkey[:8], env)
         elif status == 410 or reason in ("BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic"):
@@ -102,6 +123,8 @@ def notify():
             rejected.append(pushkey)
         else:
             log.warning("apns %s %s for %s…", status, reason, pushkey[:8])
+    if devices and failed == len(devices):
+        return jsonify({"error": "apns unreachable"}), 502       # nothing got through: let the homeserver retry
     return jsonify({"rejected": rejected})
 
 

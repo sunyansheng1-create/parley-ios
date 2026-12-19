@@ -463,7 +463,11 @@ struct ChatContent: View {
         let dur = recorder.elapsed
         let res = recorder.finish(keep: !cancel)
         if cancel { return }
-        guard let res, dur >= 1 else { tl.error = "说话时间太短"; return }
+        guard let res, dur >= 1 else {
+            if let res { try? FileManager.default.removeItem(at: res.url.deletingLastPathComponent()) }
+            tl.error = "说话时间太短"
+            return
+        }
         Task { await tl.sendVoice(res) }
     }
 
@@ -687,6 +691,9 @@ struct ItemView: View {
         if case .image(let src, let cap, _, _) = item.kind {
             Button { Task { await tl.saveImageToPhotos(source: src, name: cap ?? "image.jpg") } } label: {
                 Label("保存到相册", systemImage: "square.and.arrow.down")
+            }
+            Button { Task { await tl.copyImage(source: src, name: cap ?? "image.jpg") } } label: {
+                Label("复制图片", systemImage: "doc.on.doc")
             }
             Button { Task { await tl.share(source: src, name: "image.jpg", mime: "image/jpeg") } } label: {
                 Label("分享 / 存储到文件", systemImage: "square.and.arrow.up")

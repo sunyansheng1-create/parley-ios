@@ -448,6 +448,7 @@ final class AppModel: ObservableObject {
     func leaveRoom(roomId: String) async {
         guard let r = room(id: roomId) else { return }
         try? await r.leave()
+        AppSettings.shared.forgetRoom(roomId)
     }
 
     /// Look a person up by plain user name ("alice"); the server suffix is added for them.

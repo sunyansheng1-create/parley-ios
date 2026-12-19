@@ -145,6 +145,10 @@ final class AppSettings: ObservableObject {
         if let date { d.set(date.timeIntervalSince1970, forKey: "clearedAt." + roomId) }
         else { d.removeObject(forKey: "clearedAt." + roomId) }
     }
+    /// Forget everything kept locally for a chat we left.
+    func forgetRoom(_ roomId: String) {
+        for k in ["draft.", "hidden.", "clearedAt.", "msgAlert."] { d.removeObject(forKey: k + roomId) }
+    }
     @Published var recentEmoji: [String] = UserDefaults.standard.stringArray(forKey: "recentEmoji") ?? []
     func addRecentEmoji(_ e: String) {
         var r = recentEmoji.filter { $0 != e }

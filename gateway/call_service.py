@@ -660,6 +660,26 @@ def err(code, error, **extra):
     return jsonify(d), code
 
 
+_reqlog = collections.defaultdict(collections.deque)   # user -> recent request timestamps
+RATE_PER_MIN = int(os.environ.get("RATE_PER_MIN", "240"))
+
+
+def _hit(table, key, limit, window=60.0):
+    """Sliding-window counter. True when `key` is over `limit` events in the last `window` seconds."""
+    now = time.time()
+    with _lock:
+        q = table[key]
+        while q and q[0] < now - window:
+            q.popleft()
+        if len(q) >= limit:
+            return True
+        q.append(now)
+        if len(table) > 5000:                       # bound memory against key-spraying
+            for k in [k for k, d in table.items() if not d or d[-1] < now - window]:
+                table.pop(k, None)
+    return False
+
+
 def guarded(fn):
     def wrapper(*a, **kw):
         try:
@@ -668,6 +688,8 @@ def guarded(fn):
             return err(503, "upstream")
         if not ident:
             return err(401, "unauthorized")
+        if _hit(_reqlog, ident[0], RATE_PER_MIN):
+            return err(429, "rate_limited")
         request.ident = ident
         _tokens[ident[0]] = request.headers.get("Authorization", "")[7:].strip()
         return fn(*a, **kw)
@@ -690,6 +712,7 @@ def health():
 def device():
     uid, dev = request.ident
     if request.method == "DELETE":
+        _tokens.pop(uid, None)          # signed out: forget the stored access token too
         with _lock:
             if devices.get(uid, {}).pop(dev, None) is not None:
                 if not devices[uid]:
