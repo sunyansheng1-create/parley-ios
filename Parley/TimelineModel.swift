@@ -38,6 +38,8 @@ struct ChatItem: Identifiable {
     var reply: ReplyInfo?
     var edited = false
     var canEdit = false
+    var readBy: [String] = []        // other people who have read up to (at least) this message
+    var showReceipt = false          // only the latest own message shows its read state
 }
 
 struct ReactionChip: Identifiable {
@@ -58,8 +60,17 @@ private final class TLListener: TimelineListener, @unchecked Sendable {
     func onUpdate(diff: [TimelineDiff]) { handler(diff) }
 }
 
+private final class TypingListener: TypingNotificationsListener, @unchecked Sendable {
+    let handler: @Sendable ([String]) -> Void
+    init(_ h: @escaping @Sendable ([String]) -> Void) { handler = h }
+    func call(typingUserIds: [String]) { handler(typingUserIds) }
+}
+
 @MainActor
 final class TimelineModel: ObservableObject {
+    @Published var typingText = ""
+    @Published var bulkBusy = false
+    @Published var bulkStatus = ""
     @Published var items: [ChatItem] = []
     @Published var title: String = ""
     @Published var error: String?
@@ -82,7 +93,11 @@ final class TimelineModel: ObservableObject {
     private var fileHandle: MediaFileHandle?
     private var paginating = false
     private var loaded = false
-    private var reachedStart = false
+    @Published private var reachedStart = false
+    private var typingHandle: TaskHandle?
+    private var typingOn = false
+    private var typingIdle: Task<Void, Never>?
+    private var markTask: Task<Void, Never>?
     @Published var loadingHistory = false
     var historyComplete: Bool { reachedStart }
 
@@ -122,6 +137,9 @@ final class TimelineModel: ObservableObject {
             handle = await tl.addListener(listener: TLListener { [weak self] diffs in
                 Task { @MainActor in self?.apply(diffs) }
             })
+            typingHandle = await room.subscribeToTypingNotifications(listener: TypingListener { [weak self] ids in
+                Task { @MainActor in self?.setTyping(ids) }
+            })
             await loadMore()
             await markRead()
             loaded = true
@@ -131,10 +149,45 @@ final class TimelineModel: ObservableObject {
     }
 
     func stop() {
+        noteTyping(false)
+        markTask?.cancel()
         loaded = false
         handle = nil
+        typingHandle = nil
         timeline = nil
     }
+
+    // MARK: - Typing indicator
+
+    private func setTyping(_ ids: [String]) {
+        let others = ids.filter { $0 != myId }
+        if others.isEmpty { typingText = ""; return }
+        if isDirect {
+            typingText = "对方正在输入…"
+        } else {
+            let names = others.prefix(2).map { AppSettings.shared.nickname(for: $0) ?? Config.shortName($0) }
+            typingText = names.joined(separator: "、") + (others.count > 2 ? " 等\(others.count)人" : "") + " 正在输入…"
+        }
+    }
+
+    /// Call on every keystroke (`true`) and when the draft is emptied / sent (`false`).
+    func noteTyping(_ on: Bool) {
+        guard AppSettings.shared.sendTyping else { return }
+        typingIdle?.cancel()
+        if on {
+            typingOn = true
+            Task { [room] in try? await room.typingNotice(isTyping: true) }    // the SDK throttles repeats itself
+            typingIdle = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 3_500_000_000)
+                if !Task.isCancelled { self?.noteTyping(false) }
+            }
+        } else if typingOn {
+            typingOn = false
+            Task { [room] in try? await room.typingNotice(isTyping: false) }
+        }
+    }
+
+    var loadingMore: Bool { paginating }
 
     func loadMore() async {
         guard let tl = timeline, !paginating, !reachedStart else { return }
@@ -147,8 +200,19 @@ final class TimelineModel: ObservableObject {
         }
     }
 
+    /// Only counts as "read" while the app is really in front; honours the privacy switch.
     func markRead() async {
-        try? await timeline?.markAsRead(receiptType: .read)
+        guard UIApplication.shared.applicationState == .active else { return }
+        let type: ReceiptType = AppSettings.shared.sendReceipts ? .read : .readPrivate
+        try? await timeline?.markAsRead(receiptType: type)
+    }
+
+    private func scheduleMarkRead() {
+        markTask?.cancel()
+        markTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            if !Task.isCancelled { await self?.markRead() }
+        }
     }
 
     // MARK: - Diffs
@@ -170,7 +234,7 @@ final class TimelineModel: ObservableObject {
             }
         }
         let prevLast = items.last?.id
-        items = Self.collapseUndecrypted(raw.compactMap { Self.map($0, me: myId) })
+        items = buildItems()
         if loaded, let l = items.last, l.id != prevLast, !l.isOwn, abs(l.time.timeIntervalSinceNow) < 20,
            CallManager.shared.phase == .idle {
             switch l.kind {
@@ -178,7 +242,40 @@ final class TimelineModel: ObservableObject {
             default: AppSettings.shared.playIncoming(roomId: roomId)
             }
         }
-        Task { await markRead() }
+        scheduleMarkRead()
+    }
+
+    /// Everything the timeline holds, before the "deleted for me" filters.
+    private func allMapped() -> [ChatItem] { raw.compactMap { Self.map($0, me: myId) } }
+
+    private func buildItems() -> [ChatItem] {
+        let hidden = AppSettings.shared.hiddenIds(for: roomId)
+        let cleared = AppSettings.shared.clearedAt(for: roomId)
+        let visible = allMapped().filter { it in
+            if case .date = it.kind { return true }
+            if let e = it.eventId, hidden.contains(e) { return false }
+            return it.time > cleared
+        }
+        var out = Self.pruneDates(Self.collapseUndecrypted(visible))
+        // A receipt on a later event also means every earlier message was read.
+        var readers = Set<String>()
+        for i in out.indices.reversed() {
+            readers.formUnion(out[i].readBy)
+            if out[i].isOwn { out[i].readBy = Array(readers) }
+        }
+        if let i = out.lastIndex(where: { $0.isOwn && $0.eventId != nil }) { out[i].showReceipt = true }
+        return out
+    }
+
+    /// Drop day headings that no longer have messages under them.
+    private static func pruneDates(_ list: [ChatItem]) -> [ChatItem] {
+        var out: [ChatItem] = []
+        for it in list {
+            if case .date = it.kind, let last = out.last, case .date = last.kind { out.removeLast() }
+            out.append(it)
+        }
+        if let last = out.last, case .date = last.kind { out.removeLast() }
+        return out
     }
 
     private static func map(_ item: TimelineItem, me: String = "") -> ChatItem? {
@@ -201,6 +298,7 @@ final class TimelineModel: ObservableObject {
         base.eventOrTx = ev.eventOrTransactionId
         if case .eventId(let eid) = ev.eventOrTransactionId { base.eventId = eid }
         base.canEdit = ev.isEditable
+        base.readBy = ev.readReceipts.keys.filter { $0 != me }
         base.reactions = ev.reactions.map { r in
             ReactionChip(key: r.key, count: r.senders.count, mine: r.senders.contains { $0.senderId == me })
         }
@@ -272,6 +370,7 @@ final class TimelineModel: ObservableObject {
         guard !t.isEmpty, let tl = timeline else { return }
         let reply = replyTo
         let edit = editing
+        noteTyping(false)
         replyTo = nil
         editing = nil
         do {
@@ -295,6 +394,7 @@ final class TimelineModel: ObservableObject {
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         do {
             let local = try Self.copyToTemp(url)
+            defer { try? FileManager.default.removeItem(at: local.deletingLastPathComponent()) }
             let size = (try? FileManager.default.attributesOfItem(atPath: local.path)[.size] as? UInt64) ?? nil
             let mime = Self.mimeType(for: local)
             let params = UploadParameters(source: .file(filename: local.path),
@@ -342,6 +442,7 @@ final class TimelineModel: ObservableObject {
         do {
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }      // don't leave uploaded copies behind
             let local = dir.appendingPathComponent(filename)
             try data.write(to: local)
             var w: UInt64?, hgt: UInt64?
@@ -362,7 +463,7 @@ final class TimelineModel: ObservableObject {
     func sendVoice(_ v: VoiceRecorder.Result) async {
         guard let tl = timeline else { return }
         sending += 1
-        defer { sending -= 1 }
+        defer { sending -= 1; try? FileManager.default.removeItem(at: v.url.deletingLastPathComponent()) }
         do {
             let size = (try? FileManager.default.attributesOfItem(atPath: v.url.path)[.size] as? UInt64) ?? nil
             let params = UploadParameters(source: .file(filename: v.url.path),
@@ -432,9 +533,66 @@ final class TimelineModel: ObservableObject {
         _ = try? await tl.retrySend(itemId: id, target: .event)
     }
 
+    /// Delete for everyone (the message is redacted on the server, so it disappears on both phones).
     func redact(_ item: ChatItem) async {
         guard let id = item.eventOrTx, let tl = timeline else { return }
-        try? await tl.redactEvent(eventOrTransactionId: id, reason: nil)
+        do {
+            try await tl.redactEvent(eventOrTransactionId: id, reason: nil)
+        } catch {
+            self.error = "删除失败：你没有权限删除这条消息，或网络不可用。"
+        }
+    }
+
+    // MARK: - Local-only deletion and bulk deletion
+
+    /// "Delete for me": hide on this phone only; the other side keeps the message.
+    func deleteForMe(_ list: [ChatItem]) {
+        AppSettings.shared.hide(list.compactMap { $0.eventId }, in: roomId)
+        items = buildItems()
+    }
+
+    /// "Clear chat for me": everything up to the newest message currently known is hidden here.
+    func clearForMe() {
+        let newest = allMapped().filter { if case .date = $0.kind { return false }; return true }.map(\.time).max()
+        if let newest { AppSettings.shared.setClearedAt(newest, for: roomId) }
+        items = buildItems()
+    }
+
+    func deleteSelectedForEveryone(_ list: [ChatItem]) async -> String {
+        var ok = 0, fail = 0
+        for it in list {
+            guard let id = it.eventOrTx, let tl = timeline else { fail += 1; continue }
+            do { try await tl.redactEvent(eventOrTransactionId: id, reason: nil); ok += 1 } catch { fail += 1 }
+        }
+        return fail == 0 ? "已为所有人删除 \(ok) 条消息" : "已删除 \(ok) 条，\(fail) 条没有权限（只能删除自己发送的消息）"
+    }
+
+    /// "Delete everything for everyone": redacts every message of the chat the server lets us redact
+    /// (our own always; others' too if we are a room admin, e.g. in a private 1:1 chat), then clears locally.
+    func clearForEveryone() async -> String {
+        guard let tl = timeline, !bulkBusy else { return "" }
+        bulkBusy = true
+        bulkStatus = "正在读取聊天记录…"
+        defer { bulkBusy = false; bulkStatus = "" }
+        await loadAllHistory()
+        let targets = allMapped().filter { it in
+            switch it.kind {
+            case .system, .date, .readMarker: return false
+            default: return it.eventOrTx != nil && it.state == ""
+            }
+        }
+        var ok = 0, fail = 0
+        for (n, it) in targets.enumerated() {
+            bulkStatus = "正在删除 \(n + 1)/\(targets.count)"
+            if let id = it.eventOrTx {
+                do { try await tl.redactEvent(eventOrTransactionId: id, reason: nil); ok += 1 } catch { fail += 1 }
+            }
+            try? await Task.sleep(nanoseconds: 30_000_000)
+        }
+        clearForMe()
+        if targets.isEmpty { return "没有可删除的消息" }
+        return fail == 0 ? "已为所有人删除全部 \(ok) 条消息"
+                         : "已删除 \(ok) 条；另外 \(fail) 条无权删除（对方发的消息只有管理员才能删除），已在你的手机上隐藏。"
     }
 
     // MARK: - Media
@@ -488,6 +646,7 @@ final class TimelineModel: ObservableObject {
 
     func playVoice(id: String, source: MediaSource, name: String, mime: String?) async {
         if VoicePlayer.shared.playingId == id { VoicePlayer.shared.stop(); return }
+        if CallManager.shared.phase != .idle { self.error = "通话中无法播放语音消息"; return }
         downloading = true
         defer { downloading = false }
         do {

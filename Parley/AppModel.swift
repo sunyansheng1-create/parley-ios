@@ -189,6 +189,9 @@ final class AppModel: ObservableObject {
         }
         client = nil
         SessionStore.clear()
+        ActiveChat.roomId = nil
+        Task { try? await UNUserNotificationCenter.current().setBadgeCount(0) }   // no stale badge after sign-out
+        UNUserNotificationCenter.current().removeAllDeliveredNotifications()
         phase = .loggedOut
     }
 

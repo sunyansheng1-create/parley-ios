@@ -101,6 +101,9 @@ final class AppSettings: ObservableObject {
     @Published var showPreview: Bool { didSet { g.set(showPreview, forKey: "showPreview") } }
     @Published var notifySound: Bool { didSet { g.set(notifySound, forKey: "notifySound") } }
     @Published var enterToSend: Bool { didSet { d.set(enterToSend, forKey: "enterToSend") } }
+    /// Tell the other side that we are typing / that we have read their messages.
+    @Published var sendTyping: Bool { didSet { d.set(sendTyping, forKey: "sendTyping") } }
+    @Published var sendReceipts: Bool { didSet { d.set(sendReceipts, forKey: "sendReceipts") } }
 
     private init() {
         let d = UserDefaults.standard
@@ -115,9 +118,39 @@ final class AppSettings: ObservableObject {
         showPreview = g.object(forKey: "showPreview") as? Bool ?? true
         notifySound = g.object(forKey: "notifySound") as? Bool ?? true
         enterToSend = d.bool(forKey: "enterToSend")
+        sendTyping = d.object(forKey: "sendTyping") as? Bool ?? true
+        sendReceipts = d.object(forKey: "sendReceipts") as? Bool ?? true
         nightTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshNight() }
         }
+    }
+
+    // MARK: local chat state (drafts, messages hidden on this device only, recent emoji)
+    func draft(for roomId: String) -> String { d.string(forKey: "draft." + roomId) ?? "" }
+    func setDraft(_ t: String, for roomId: String) {
+        if t.isEmpty { d.removeObject(forKey: "draft." + roomId) } else { d.set(t, forKey: "draft." + roomId) }
+    }
+    func hiddenIds(for roomId: String) -> Set<String> { Set(d.stringArray(forKey: "hidden." + roomId) ?? []) }
+    func hide(_ ids: [String], in roomId: String) {
+        guard !ids.isEmpty else { return }
+        var all = d.stringArray(forKey: "hidden." + roomId) ?? []
+        all.append(contentsOf: ids)
+        d.set(Array(all.suffix(5000)), forKey: "hidden." + roomId)
+    }
+    /// Messages up to this server timestamp are hidden ("clear chat for me").
+    func clearedAt(for roomId: String) -> Date {
+        Date(timeIntervalSince1970: d.double(forKey: "clearedAt." + roomId))
+    }
+    func setClearedAt(_ date: Date?, for roomId: String) {
+        if let date { d.set(date.timeIntervalSince1970, forKey: "clearedAt." + roomId) }
+        else { d.removeObject(forKey: "clearedAt." + roomId) }
+    }
+    @Published var recentEmoji: [String] = UserDefaults.standard.stringArray(forKey: "recentEmoji") ?? []
+    func addRecentEmoji(_ e: String) {
+        var r = recentEmoji.filter { $0 != e }
+        r.insert(e, at: 0)
+        recentEmoji = Array(r.prefix(24))
+        d.set(recentEmoji, forKey: "recentEmoji")
     }
 
     // MARK: ringtone preview
@@ -168,6 +201,7 @@ final class AppSettings: ObservableObject {
     }
 
     private var player: AVAudioPlayer?
+    private var previewStop: DispatchWorkItem?
     func preview(_ r: RingtoneChoice) {
         player?.stop()
         guard r != .silent, let url = Bundle.main.url(forResource: "ring_\(r.rawValue)", withExtension: "wav") else {
@@ -178,6 +212,9 @@ final class AppSettings: ObservableObject {
         try? AVAudioSession.sharedInstance().setActive(true)
         player = try? AVAudioPlayer(contentsOf: url)
         player?.play()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in self?.player?.stop() }
+        previewStop?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.player?.stop() }
+        previewStop = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: w)
     }
 }

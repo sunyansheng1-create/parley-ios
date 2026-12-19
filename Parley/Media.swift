@@ -191,8 +191,15 @@ final class VoiceRecorder: NSObject, ObservableObject {
 final class VoicePlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     static let shared = VoicePlayer()
     @Published var playingId: String?
+    @Published var rate: Float = 1
     private var player: AVAudioPlayer?
     private var keep: AnyObject?
+
+    /// 1x → 1.5x → 2x, applied immediately while a voice note is playing.
+    func cycleRate() {
+        rate = rate == 1 ? 1.5 : (rate == 1.5 ? 2 : 1)
+        player?.rate = rate
+    }
 
     func toggle(id: String, file: URL, handle: AnyObject?) -> String? {
         if playingId == id { stop(); return nil }
@@ -202,6 +209,8 @@ final class VoicePlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
             try session.setCategory(.playback, mode: .default)
             try session.setActive(true)
             let p = try AVAudioPlayer(contentsOf: file)
+            p.enableRate = true
+            p.rate = rate
             p.delegate = self
             guard p.play() else { return "无法播放这条语音" }
             player = p; keep = handle; playingId = id
@@ -212,7 +221,12 @@ final class VoicePlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     func stop() {
+        let wasPlaying = player != nil
         player?.stop(); player = nil; keep = nil; playingId = nil
+        // Give the audio session back so music / podcasts can resume (never touch it during a call).
+        if wasPlaying, CallManager.shared.phase == .idle {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {

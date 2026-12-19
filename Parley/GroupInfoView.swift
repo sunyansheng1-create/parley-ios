@@ -7,6 +7,7 @@ struct GroupInfoView: View {
     @Environment(\.dismiss) private var dismiss
     let room: Room
     let title: String
+    var tl: TimelineModel? = nil
 
     struct Member: Identifiable {
         let id: String
@@ -54,6 +55,7 @@ struct GroupInfoView: View {
                         }
                     }
                 }
+                if let tl { ChatClearSection(tl: tl) }
                 if let error { Text(error).foregroundStyle(.red).font(.footnote) }
             }
             .searchable(text: $term, prompt: "搜索好友或输入用户名")

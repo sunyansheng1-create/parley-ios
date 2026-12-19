@@ -33,6 +33,10 @@ struct ChatContent: View {
     @State private var highlightId: String?
     @State private var showSearch = false
     @State private var profileTarget: ProfileTarget?
+    @State private var selecting = false
+    @State private var selected: Set<String> = []
+    @State private var forwardReq: ForwardRequest?
+    @State private var askBulkDelete = false
     @StateObject private var recorder = VoiceRecorder()
     @ObservedObject private var voicePlayer = VoicePlayer.shared
     let room: Room
@@ -47,21 +51,42 @@ struct ChatContent: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 6) {
-                        Button("加载更早的消息") { Task { await tl.loadMore() } }
-                            .font(.footnote).padding(.vertical, 6)
-                        ForEach(tl.items) { item in
-                            ItemView(item: item, tl: tl,
-                                     onReply: { tl.editing = nil; tl.replyTo = $0; focused = true },
-                                     onEdit: { startEdit($0) },
-                                     onProfile: { i in
-                                         guard !i.isOwn, !i.sender.isEmpty else { return }
-                                         profileTarget = ProfileTarget(userId: i.sender, name: i.senderName,
-                                                                       isDirectPeer: tl.isDirect)
-                                     })
-                                .background(highlightId == item.id ? Color.yellow.opacity(0.3) : Color.clear)
-                                .id(item.id)
+                        if !tl.historyComplete {
+                            Button("加载更早的消息") { Task { await loadOlder(proxy, force: true) } }
+                                .font(.footnote).padding(.vertical, 6)
+                                .onAppear { Task { await loadOlder(proxy, force: false) } }     // reaching the top loads the next page
                         }
-                        Color.clear.frame(height: 1)
+                        ForEach(tl.items) { item in
+                            HStack(spacing: 6) {
+                                if selecting {
+                                    Image(systemName: selected.contains(item.id) ? "checkmark.circle.fill" : "circle")
+                                        .font(.title3)
+                                        .foregroundStyle(selected.contains(item.id) ? Color.accentColor : Color.secondary)
+                                        .opacity(isSelectable(item) ? 1 : 0)
+                                }
+                                ItemView(item: item, tl: tl,
+                                         onReply: { tl.editing = nil; tl.replyTo = $0; focused = true },
+                                         onEdit: { startEdit($0) },
+                                         onProfile: { i in
+                                             guard !i.isOwn, !i.sender.isEmpty else { return }
+                                             profileTarget = ProfileTarget(userId: i.sender, name: i.senderName,
+                                                                           isDirectPeer: tl.isDirect)
+                                         },
+                                         onForward: { forwardReq = ForwardRequest(items: [$0], merged: false) },
+                                         onSelect: { i in selecting = true; selected = [i.id]; focused = false })
+                            }
+                            .overlay {
+                                if selecting {
+                                    Color.clear.contentShape(Rectangle())
+                                        .onTapGesture { toggleSelect(item) }
+                                }
+                            }
+                            .background(highlightId == item.id ? Color.yellow.opacity(0.3) : Color.clear)
+                            .id(item.id)
+                        }
+                        // The sentinel is what we scroll to: scrolling to the last bubble itself would stop
+                        // short of it, the sentinel would stay off-screen and "at bottom" would never be true.
+                        Color.clear.frame(height: 20)
                             .id("bottom-sentinel")
                             .onAppear { atBottom = true; newCount = 0 }
                             .onDisappear { atBottom = false }
@@ -69,9 +94,9 @@ struct ChatContent: View {
                     .padding(.horizontal, 10)
                 }
                 .onChange(of: tl.items.last?.id) { id in
-                    guard let id, let last = tl.items.last else { return }
+                    guard id != nil, let last = tl.items.last else { return }
                     if atBottom || last.isOwn {
-                        withAnimation { proxy.scrollTo(id, anchor: .bottom) }
+                        scrollToBottom(proxy)
                     } else if !last.isOwn {
                         switch last.kind {
                         case .system, .date, .readMarker, .undecrypted: break
@@ -89,7 +114,7 @@ struct ChatContent: View {
                 .overlay(alignment: .bottomTrailing) {
                     if !atBottom {
                         Button {
-                            if let last = tl.items.last { withAnimation { proxy.scrollTo(last.id, anchor: .bottom) } }
+                            scrollToBottom(proxy)
                             newCount = 0
                         } label: {
                             HStack(spacing: 6) {
@@ -105,9 +130,24 @@ struct ChatContent: View {
                         .transition(.scale.combined(with: .opacity))
                     }
                 }
+                .overlay(alignment: .bottomLeading) {
+                    if !tl.typingText.isEmpty {
+                        Text(tl.typingText)
+                            .font(.caption).foregroundStyle(.secondary)
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .padding(10)
+                            .transition(.opacity)
+                    }
+                }
                 .animation(.easeOut(duration: 0.15), value: atBottom)
+                .animation(.easeOut(duration: 0.15), value: tl.typingText)
                 .scrollDismissesKeyboard(.interactively)
                 .onTapGesture { focused = false; showEmoji = false; showPlus = false }
+                .onChange(of: focused) { f in
+                    // keep the newest message in view when the keyboard slides up
+                    if f && atBottom { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { scrollToBottom(proxy) } }
+                }
             }
             if tl.sending > 0 || tl.downloading {
                 HStack(spacing: 8) {
@@ -116,21 +156,51 @@ struct ChatContent: View {
                 }.padding(6)
             }
             Divider()
-            if let r = tl.replyTo {
-                banner(icon: "arrowshape.turn.up.left", title: "回复 \(r.senderName)", sub: previewText(r)) { tl.replyTo = nil }
-            }
-            if let e = tl.editing {
-                banner(icon: "pencil", title: "编辑消息", sub: previewText(e)) { tl.editing = nil; text = "" }
-            }
-            composer
-            if showPlus {
-                plusPanel.transition(.move(edge: .bottom))
-            }
-            if showEmoji {
-                EmojiPanel(onPick: { text += $0 }, onDelete: { if !text.isEmpty { text.removeLast() } })
-                    .transition(.move(edge: .bottom))
+            if selecting {
+                selectionBar
+            } else {
+                if let r = tl.replyTo {
+                    banner(icon: "arrowshape.turn.up.left", title: "回复 \(r.senderName)", sub: previewText(r)) { tl.replyTo = nil }
+                }
+                if let e = tl.editing {
+                    banner(icon: "pencil", title: "编辑消息", sub: previewText(e)) { tl.editing = nil; text = "" }
+                }
+                composer
+                if showPlus {
+                    plusPanel.transition(.move(edge: .bottom))
+                }
+                if showEmoji {
+                    EmojiPanel(onPick: { text += $0 }, onDelete: { if !text.isEmpty { text.removeLast() } })
+                        .transition(.move(edge: .bottom))
+                }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            Task { await tl.markRead() }
+        }
+        .sheet(item: $forwardReq) { req in
+            ForwardPickerView(count: req.items.count, merged: req.merged) { ids in
+                let title = tl.isDirect ? "\(model.displayName.isEmpty ? "我" : model.displayName) 与 \(displayTitle)" : tl.title
+                selecting = false; selected = []
+                Task {
+                    tl.error = await Forwarder.forward(items: req.items, merged: req.merged, sourceTitle: title,
+                                                       to: ids, from: tl, model: model)
+                }
+            }
+        }
+        .confirmationDialog("删除所选消息", isPresented: $askBulkDelete, titleVisibility: .visible) {
+            Button("仅为我删除", role: .destructive) {
+                tl.deleteForMe(selectedItems); selecting = false; selected = []
+            }
+            if !selectedItems.isEmpty && selectedItems.allSatisfy({ $0.isOwn }) || tl.isDirect {
+                Button("为所有人删除", role: .destructive) {
+                    let list = selectedItems
+                    selecting = false; selected = []
+                    Task { tl.error = await tl.deleteSelectedForEveryone(list) }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { Text("“仅为我删除”只影响这部手机；“为所有人删除”会让对方那里也消失。") }
         .navigationTitle(displayTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -170,10 +240,17 @@ struct ChatContent: View {
         .sheet(isPresented: $showSearch) {
             ChatSearchView(tl: tl) { id in scrollTarget = id }
         }
-        .sheet(isPresented: $showGroupInfo) { GroupInfoView(room: room, title: tl.title) }
+        .sheet(isPresented: $showGroupInfo) { GroupInfoView(room: room, title: tl.title, tl: tl) }
         .overlay { if recorder.isRecording { recordingHUD } }
         .task { await tl.start() }
-        .onAppear { syncActive(); alertMode = settings.alert(for: tl.roomId) }
+        .onAppear {
+            syncActive(); alertMode = settings.alert(for: tl.roomId)
+            if text.isEmpty { text = settings.draft(for: tl.roomId) }
+        }
+        .onChange(of: text) { t in
+            if tl.editing == nil { settings.setDraft(t, for: tl.roomId) }      // unsent text survives leaving the chat
+            tl.noteTyping(!t.isEmpty && tl.editing == nil)
+        }
         .onChange(of: tl.peerName) { _ in syncActive() }
         .onChange(of: tl.title) { _ in syncActive() }
         .onChange(of: tl.isDirect) { _ in syncActive() }
@@ -271,6 +348,7 @@ struct ChatContent: View {
                 }
                 Button {
                     let t = text; text = ""
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     Task { await tl.send(text: t) }
                 } label: {
                     Image(systemName: tl.editing == nil ? "arrow.up.circle.fill" : "checkmark.circle.fill")
@@ -280,6 +358,59 @@ struct ChatContent: View {
             }
         }
         .padding(.horizontal, 6).padding(.vertical, 6)
+    }
+
+    // MARK: scrolling & multi-select
+
+    private func scrollToBottom(_ proxy: ScrollViewProxy) {
+        withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom-sentinel", anchor: .bottom) }
+        // Lazy rows (images, long text) settle a moment later; nudge again once layout is done.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { proxy.scrollTo("bottom-sentinel", anchor: .bottom) }
+    }
+
+    /// Load one more page upwards while keeping the message the user was looking at in place.
+    private func loadOlder(_ proxy: ScrollViewProxy, force: Bool) async {
+        guard !tl.loadingMore, !tl.historyComplete, force || !atBottom else { return }
+        let anchor = tl.items.first(where: { if case .date = $0.kind { return false }; return true })?.id
+        await tl.loadMore()
+        if let anchor { proxy.scrollTo(anchor, anchor: .top) }
+    }
+
+    private func isSelectable(_ i: ChatItem) -> Bool {
+        switch i.kind {
+        case .date, .system, .readMarker, .undecrypted: return false
+        default: return true
+        }
+    }
+
+    private func toggleSelect(_ i: ChatItem) {
+        guard isSelectable(i) else { return }
+        if selected.contains(i.id) { selected.remove(i.id) } else { selected.insert(i.id) }
+    }
+
+    private var selectedItems: [ChatItem] { tl.items.filter { selected.contains($0.id) } }
+
+    private var selectionBar: some View {
+        HStack {
+            Button("取消") { selecting = false; selected = [] }
+            Spacer()
+            Text(selected.isEmpty ? "选择消息" : "已选 \(selected.count) 条").font(.subheadline).foregroundStyle(.secondary)
+            Spacer()
+            Button { forwardReq = ForwardRequest(items: selectedItems, merged: false) } label: {
+                VStack(spacing: 2) { Image(systemName: "arrowshape.turn.up.right"); Text("逐条转发").font(.caption2) }
+            }
+            .disabled(selected.isEmpty)
+            Button { forwardReq = ForwardRequest(items: selectedItems, merged: true) } label: {
+                VStack(spacing: 2) { Image(systemName: "text.bubble"); Text("合并转发").font(.caption2) }
+            }
+            .disabled(selected.isEmpty)
+            Button(role: .destructive) { askBulkDelete = true } label: {
+                VStack(spacing: 2) { Image(systemName: "trash"); Text("删除").font(.caption2) }
+            }
+            .disabled(selected.isEmpty)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .background(Color(.secondarySystemBackground))
     }
 
     private var displayTitle: String {
@@ -433,6 +564,9 @@ struct ItemView: View {
     var onReply: (ChatItem) -> Void
     var onEdit: (ChatItem) -> Void
     var onProfile: (ChatItem) -> Void = { _ in }
+    var onForward: (ChatItem) -> Void = { _ in }
+    var onSelect: (ChatItem) -> Void = { _ in }
+    @State private var askDelete = false
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject private var voice = VoicePlayer.shared
     @Environment(\.openURL) private var openURL
@@ -484,6 +618,15 @@ struct ItemView: View {
                             in: RoundedRectangle(cornerRadius: 16))
                 .foregroundStyle(item.isOwn ? Color.white : Color.primary)
                 .contextMenu { menu }
+                .confirmationDialog("删除消息", isPresented: $askDelete, titleVisibility: .visible) {
+                    Button("仅为我删除", role: .destructive) { tl.deleteForMe([item]) }
+                    if item.isOwn {
+                        Button("为所有人删除", role: .destructive) { Task { await tl.redact(item) } }
+                    } else if tl.isDirect {
+                        Button("为双方删除", role: .destructive) { Task { await tl.redact(item) } }
+                    }
+                    Button("取消", role: .cancel) {}
+                } message: { Text("“仅为我删除”只影响这部手机；“为所有人删除”会让对方那里也消失。") }
                 if !item.reactions.isEmpty {
                     HStack(spacing: 4) {
                         ForEach(item.reactions) { r in
@@ -502,6 +645,14 @@ struct ItemView: View {
                     Text(item.time.formatted(date: .omitted, time: .shortened))
                     if item.edited { Text("已编辑") }
                     if item.state == "sending" { Image(systemName: "clock") }
+                    if item.isOwn, item.showReceipt, item.state == "" {
+                        if tl.isDirect {
+                            Text(item.readBy.isEmpty ? "已送达" : "已读")
+                                .foregroundStyle(item.readBy.isEmpty ? Color.secondary : Color.accentColor)
+                        } else if !item.readBy.isEmpty {
+                            Text("\(item.readBy.count) 人已读").foregroundStyle(Color.accentColor)
+                        }
+                    }
                     if item.state == "failed" {
                         Button { Task { await tl.retry(item) } } label: {
                             Label("发送失败，点击重试", systemImage: "exclamationmark.circle").foregroundStyle(.red)
@@ -551,10 +702,10 @@ struct ItemView: View {
                 Label("分享 / 存储到文件", systemImage: "square.and.arrow.up")
             }
         }
-        if item.isOwn {
-            Button(role: .destructive) { Task { await tl.redact(item) } } label: {
-                Label("撤回", systemImage: "trash")
-            }
+        if item.eventId != nil {
+            Button { onForward(item) } label: { Label("转发", systemImage: "arrowshape.turn.up.right") }
+            Button { onSelect(item) } label: { Label("多选", systemImage: "checkmark.circle") }
+            Button(role: .destructive) { askDelete = true } label: { Label("删除…", systemImage: "trash") }
         }
     }
 
@@ -565,6 +716,7 @@ struct ItemView: View {
             Text(Linkify.attributed(t, own: item.isOwn)).font(.system(size: size)).textSelection(.enabled)
         case .voice(let src, let dur, let name, let mime):
             let playing = voice.playingId == item.id
+            HStack(spacing: 8) {
             Button {
                 Task { await tl.playVoice(id: item.id, source: src, name: name, mime: mime) }
             } label: {
@@ -580,6 +732,16 @@ struct ItemView: View {
                 }
                 .foregroundStyle(item.isOwn ? Color.white : Color.primary)
                 .frame(minWidth: 140, alignment: .leading)
+            }
+            if playing {
+                Button { voice.cycleRate() } label: {
+                    Text(voice.rate == 1 ? "1x" : (voice.rate == 1.5 ? "1.5x" : "2x"))
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6).padding(.vertical, 3)
+                        .background((item.isOwn ? Color.white : Color.accentColor).opacity(0.25), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
             }
         case .emote(let t): Text("* \(item.senderName) \(t)").font(.system(size: size)).italic()
         case .other(let t): Text(t).font(.system(size: size))
@@ -682,6 +844,7 @@ final class OneShotLocation: NSObject, ObservableObject, CLLocationManagerDelega
 
     func request() async -> CLLocation? {
         mgr.delegate = self
+        finish(nil)        // a second tap must not leave the first request waiting forever
         return await withCheckedContinuation { c in
             cont = c
             switch mgr.authorizationStatus {
@@ -717,6 +880,14 @@ struct EmojiPanel: View {
     var onPick: (String) -> Void
     var onDelete: () -> Void
     @State private var tab = 0
+    @ObservedObject private var settings = AppSettings.shared
+
+    /// First tab = recently used, then the fixed categories.
+    private var allSets: [(icon: String, items: [String])] {
+        var a: [(icon: String, items: [String])] = [(icon: "🕘", items: settings.recentEmoji)]
+        a.append(contentsOf: Self.sets)
+        return a
+    }
 
     private static func chars(_ s: String) -> [String] { s.map { String($0) } }
 
@@ -735,8 +906,8 @@ struct EmojiPanel: View {
             Divider()
             ScrollView {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 8), spacing: 6) {
-                    ForEach(Array(Self.sets[tab].items.enumerated()), id: \.offset) { _, e in
-                        Button { onPick(e) } label: { Text(e).font(.system(size: 28)) }
+                    ForEach(Array(allSets[min(tab, allSets.count - 1)].items.enumerated()), id: \.offset) { _, e in
+                        Button { settings.addRecentEmoji(e); onPick(e) } label: { Text(e).font(.system(size: 28)) }
                             .buttonStyle(.plain)
                     }
                 }
@@ -745,9 +916,9 @@ struct EmojiPanel: View {
             .frame(height: 220)
             Divider()
             HStack {
-                ForEach(0..<Self.sets.count, id: \.self) { i in
+                ForEach(0..<allSets.count, id: \.self) { i in
                     Button { tab = i } label: {
-                        Text(Self.sets[i].icon).font(.title3)
+                        Text(allSets[i].icon).font(.title3)
                             .padding(6)
                             .background(tab == i ? Color(.tertiarySystemBackground) : .clear, in: RoundedRectangle(cornerRadius: 8))
                     }

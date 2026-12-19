@@ -3,6 +3,7 @@ import PhotosUI
 import QuickLook
 import UniformTypeIdentifiers
 import MatrixRustSDK
+import UserNotifications
 
 // MARK: - Root
 
@@ -142,6 +143,19 @@ struct RoomListView: View {
     @State private var showNew = false
     @State private var showAdd = false
     @State private var showSettings = false
+    @State private var query = ""
+    @ObservedObject private var settings = AppSettings.shared
+
+    private var shownRooms: [RoomSummary] {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty else { return model.rooms }
+        _ = settings.contactRev
+        return model.rooms.filter { r in
+            r.name.localizedCaseInsensitiveContains(q)
+                || r.lastMessage.localizedCaseInsensitiveContains(q)
+                || r.heroIds.contains { ($0.localizedCaseInsensitiveContains(q)) || (settings.nickname(for: $0)?.localizedCaseInsensitiveContains(q) ?? false) }
+        }
+    }
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -149,7 +163,17 @@ struct RoomListView: View {
                 if !model.syncState.isEmpty && model.syncState != "running" && model.rooms.isEmpty {
                     HStack { ProgressView(); Text("正在同步…").foregroundStyle(.secondary) }
                 }
-                ForEach(model.rooms) { r in
+                if ["offline", "error", "terminated"].contains(model.syncState) && !model.rooms.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "wifi.exclamationmark")
+                        Text("网络不可用，正在尝试重新连接…").font(.footnote)
+                    }
+                    .foregroundStyle(.orange)
+                }
+                if !query.isEmpty && shownRooms.isEmpty {
+                    Text("没有找到匹配的聊天").foregroundStyle(.secondary)
+                }
+                ForEach(shownRooms) { r in
                     if r.isInvite {
                         InviteRow(room: r)
                     } else {
@@ -173,9 +197,15 @@ struct RoomListView: View {
                 }
             }
             .listStyle(.plain)
+            .searchable(text: $query, prompt: "搜索聊天或联系人")
             .navigationTitle("Parley")
             .navigationDestination(for: String.self) { id in
                 ChatView(roomId: id)
+            }
+            .onChange(of: model.rooms) { rooms in
+                // App-icon badge = unread messages in chats that are not muted, plus pending invites.
+                let n = rooms.reduce(0) { $0 + ($1.isInvite ? 1 : ($1.isMuted ? 0 : $1.unread)) }
+                Task { try? await UNUserNotificationCenter.current().setBadgeCount(n) }
             }
             .onChange(of: path) { p in
                 ActiveChat.roomId = p.last

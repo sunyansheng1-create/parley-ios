@@ -69,6 +69,7 @@ struct ContactInfoView: View {
                         }
                     }
                 }
+                if target.isDirectPeer { ChatClearSection(tl: tl) }
                 Section {
                     NavigationLink {
                         ContactPrivacyView(tl: tl, target: target, onBlocked: { dismiss(); onBlocked() })

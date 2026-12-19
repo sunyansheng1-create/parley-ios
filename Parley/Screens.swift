@@ -101,6 +101,12 @@ struct SettingsView: View {
         NavigationStack {
             List {
                 profileSection
+                Section {
+                    Toggle("让对方看到“正在输入…”", isOn: $settings.sendTyping)
+                    Toggle("发送已读回执", isOn: $settings.sendReceipts)
+                } header: { Text("聊天隐私") } footer: {
+                    Text("关闭已读回执后，对方将看不到你是否已读你的消息。")
+                }
                 Section("通知") {
                     Toggle("显示消息内容预览", isOn: $settings.showPreview)
                     Toggle("消息提示音", isOn: $settings.notifySound)
