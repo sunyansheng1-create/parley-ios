@@ -1,0 +1,53 @@
+name: Android APK
+on:
+  push:
+    paths:
+      - "android/**"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+concurrency:
+  group: android
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+      - name: Decode signing key
+        env:
+          KS_B64: ${{ secrets.ANDROID_KS_B64 }}
+        run: |
+          printf '%s' "$KS_B64" | base64 -d > "$RUNNER_TEMP/parley.p12"
+          echo "KS_PATH=$RUNNER_TEMP/parley.p12" >> "$GITHUB_ENV"
+      - name: Build release APK
+        env:
+          KS_PASS: ${{ secrets.ANDROID_KS_PASS }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: gradle -p android :app:assembleRelease --no-daemon --stacktrace
+      - name: Collect APK
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/release/app-release.apk dist/Parley.apk
+          ls -la dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Parley-apk
+          path: dist/Parley.apk
+      - name: Upload to server
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          scp -i ~/.ssh/deploy_key dist/Parley.apk parleydeploy@74.82.193.227:/var/www/im/dl/Parley.apk
+          rm -f ~/.ssh/deploy_key
