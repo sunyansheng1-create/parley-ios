@@ -210,8 +210,8 @@ object Matrix {
             val c = builder(stored.second).homeserverUrl(stored.first.homeserverUrl).build()
             c.restoreSessionWith(stored.first, RoomLoadSettings.All)
             attach(c)
-        } catch (e: Exception) {
-            loginError.value = "登录已失效，请重新登录：${e.message}"
+        } catch (e: Throwable) {
+            loginError.value = "登录已失效，请重新登录：${errText(e)}"
             phase.value = Phase.LoggedOut
         }
     }
@@ -236,7 +236,15 @@ object Matrix {
             try {
                 registerAccount(name, password)
             } catch (e: Exception) {
-                loginError.value = e.message
+                // The account may already exist (earlier attempt succeeded but the answer got lost,
+                // or the name is taken). Try signing in with these credentials before giving up.
+                performLogin(name, password)
+                if (phase.value == Phase.LoggedIn) {
+                    runCatching { client?.setDisplayName(name) }
+                    return
+                }
+                val why = e.message ?: errText(e)
+                loginError.value = if (e is NameTaken) "这个用户名已经被占用了；如果是你自己注册的，请检查密码是否一致，或点下面的“去登录”。" else "$why\n${loginError.value ?: ""}"
                 return
             }
             performLogin(name, password)
@@ -254,8 +262,9 @@ object Matrix {
             c.login(username, password, "Parley Android", null)
             saveSession(c.session(), pass)
             attach(c)
-        } catch (e: Exception) {
-            loginError.value = "登录失败：${e.message}"
+        } catch (e: Throwable) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            loginError.value = "登录失败：${errText(e)}"
             clearSession()
         }
     }
@@ -413,12 +422,16 @@ object Matrix {
 
     // ---------------------------------------------------------------- sign-up over the plain Matrix API
 
+    private class NameTaken : Exception("这个用户名已经被占用了，换一个试试")
+
+    private fun errText(e: Throwable): String = "${e.javaClass.simpleName}: ${e.message ?: e.toString()}"
+
     private suspend fun registerAccount(username: String, password: String) = withContext(Dispatchers.IO) {
         fun post(body: JSONObject): Pair<Int, JSONObject> {
             val conn = URL("${Config.homeserver}/_matrix/client/v3/register").openConnection() as HttpURLConnection
             conn.requestMethod = "POST"
-            conn.connectTimeout = 20000
-            conn.readTimeout = 40000
+            conn.connectTimeout = 30000
+            conn.readTimeout = 90000
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json")
             conn.outputStream.use { it.write(body.toString().toByteArray()) }
@@ -440,6 +453,7 @@ object Matrix {
             .put("inhibit_login", true).put("initial_device_display_name", "Parley Android")
         val (c1, o1) = post(body)
         if (c1 == 200) return@withContext
+        if (o1.optString("errcode") == "M_USER_IN_USE") throw NameTaken()
         if (c1 != 401 || !o1.has("session")) throw Exception(explain(o1, c1))
         body.put(
             "auth",
@@ -448,6 +462,7 @@ object Matrix {
         )
         val (c2, o2) = post(body)
         if (c2 == 200) return@withContext
+        if (o2.optString("errcode") == "M_USER_IN_USE") throw NameTaken()
         throw Exception(explain(o2, c2))
     }
 }
