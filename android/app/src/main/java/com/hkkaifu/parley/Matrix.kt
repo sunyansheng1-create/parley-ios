@@ -11,6 +11,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.matrix.rustcomponents.sdk.Client
+import org.matrix.rustcomponents.sdk.HttpCertificate
+import org.matrix.rustcomponents.sdk.HttpSettings
 import org.matrix.rustcomponents.sdk.ClientBuilder
 import org.matrix.rustcomponents.sdk.ClientSessionDelegate
 import org.matrix.rustcomponents.sdk.CreateRoomParameters
@@ -42,6 +44,7 @@ import org.matrix.rustcomponents.sdk.initPlatform
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.KeyStore
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -187,6 +190,31 @@ object Matrix {
         }
     }
 
+    /**
+     * The Rust SDK normally verifies TLS through rustls-platform-verifier, which needs a Kotlin helper that
+     * is not part of the SDK package ("expect rustls-platform-verifier to be initialized"). Hand it the
+     * phone's own trusted CA list instead and switch the built-in verifier off.
+     */
+    private val systemRoots: List<HttpCertificate> by lazy {
+        val out = mutableListOf<HttpCertificate>()
+        runCatching {
+            val ks = KeyStore.getInstance("AndroidCAStore")
+            ks.load(null)
+            for (alias in ks.aliases()) {
+                val der = ks.getCertificate(alias)?.encoded ?: continue
+                val cert = runCatching { HttpCertificate.fromBytes(der) }.getOrNull()
+                    ?: runCatching {
+                        val b64 = android.util.Base64.encodeToString(der, android.util.Base64.NO_WRAP)
+                        HttpCertificate.fromBytes(
+                            ("-----BEGIN CERTIFICATE-----\n" + b64.chunked(64).joinToString("\n") + "\n-----END CERTIFICATE-----\n").toByteArray()
+                        )
+                    }.getOrNull()
+                if (cert != null) out.add(cert)
+            }
+        }
+        out
+    }
+
     private fun builder(passphrase: String): ClientBuilder {
         startTracing()
         val data = File(ctx.filesDir, "matrix-data").apply { mkdirs() }
@@ -198,6 +226,15 @@ object Matrix {
             .autoEnableCrossSigning(true)
             .autoEnableBackups(true)
             .setSessionDelegate(sessionDelegate)
+            .httpSettings(
+                HttpSettings(
+                    disableSslVerification = false,
+                    proxy = null,
+                    userAgent = null,
+                    additionalRootCertificates = systemRoots,
+                    disableBuiltInRootCertificates = true,
+                )
+            )
     }
 
     private suspend fun bootstrap() {
