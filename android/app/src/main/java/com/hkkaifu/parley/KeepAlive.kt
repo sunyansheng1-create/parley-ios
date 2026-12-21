@@ -46,6 +46,7 @@ object Diag {
         val ign = runCatching { pm.isIgnoringBatteryOptimizations(ctx.packageName) }.getOrDefault(false)
         val sb = StringBuilder()
         sb.append("电池优化：").append(if (ign) "已忽略（好）" else "未忽略（请打开）").append('\n')
+        sb.append(Hms.status(ctx)).append('\n')
         sb.append("后台被系统冻结次数：").append(n)
         if (n > 0) {
             val at = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()).format(Date(pr.getLong("lastGapAt", 0)))

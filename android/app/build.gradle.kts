@@ -53,6 +53,7 @@ dependencies {
     implementation("org.matrix.rustcomponents:sdk-android:26.12.15")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("io.livekit:livekit-android:2.32.0")
+    implementation("com.huawei.hms:push:6.12.0.300")
 
     implementation(platform("androidx.compose:compose-bom:2024.10.01"))
     implementation("androidx.compose.material3:material3")

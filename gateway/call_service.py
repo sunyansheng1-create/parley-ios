@@ -230,10 +230,103 @@ def _send_one(user_id, device_id, token, payload):
         log.warning("voip send error %s…: %s", token[:8], e)
 
 
+# ---------------------------------------------------------------- Huawei HMS Push (Android on Huawei)
+_hms_cfg = {"app": os.environ.get("HMS_APP_ID", ""), "id": os.environ.get("HMS_CLIENT_ID", ""),
+            "secret": os.environ.get("HMS_CLIENT_SECRET", "")}
+if not _hms_cfg["secret"]:
+    try:
+        for _ln in open(os.environ.get("HMS_ENV_PATH", "/etc/parley-gateway/hms.env")):
+            if "=" in _ln and not _ln.startswith("#"):
+                _k, _v = _ln.strip().split("=", 1)
+                if _k == "HMS_APP_ID":
+                    _hms_cfg["app"] = _v
+                elif _k == "HMS_CLIENT_ID":
+                    _hms_cfg["id"] = _v
+                elif _k == "HMS_CLIENT_SECRET":
+                    _hms_cfg["secret"] = _v
+    except Exception:
+        log.warning("HMS config not readable; Huawei push disabled")
+HMS_STATE = STATE_PATH + ".hms"
+hms = {}            # user_id -> {device_id: hms push token}
+_hms_tok = {"t": None, "exp": 0.0}
+
+
+def _save_hms():
+    try:
+        tmp = HMS_STATE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(hms, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, HMS_STATE)
+    except Exception as e:
+        log.warning("hms state save failed: %s", e)
+
+
+try:
+    with open(HMS_STATE) as _f:
+        hms.update(json.load(_f))
+except Exception:
+    pass
+
+
+def _hms_access_token():
+    with _lock:
+        if _hms_tok["t"] and time.time() < _hms_tok["exp"] - 120:
+            return _hms_tok["t"]
+    r = _http.post("https://oauth-login.cloud.huawei.com/oauth2/v3/token",
+                   data={"grant_type": "client_credentials", "client_id": _hms_cfg["id"],
+                         "client_secret": _hms_cfg["secret"]})
+    j = r.json()
+    with _lock:
+        _hms_tok["t"] = j["access_token"]
+        _hms_tok["exp"] = time.time() + float(j.get("expires_in", 3600))
+    return _hms_tok["t"]
+
+
+def _hms_send_one(user_id, device_id, token, payload, ttl):
+    try:
+        for attempt in range(2):
+            at = _hms_access_token()
+            r = _http.post("https://push-api.cloud.huawei.com/v1/%s/messages:send" % _hms_cfg["app"],
+                           headers={"Authorization": "Bearer " + at},
+                           json={"validate_only": False,
+                                 "message": {"data": json.dumps(payload),
+                                             "android": {"urgency": "HIGH", "ttl": ttl},
+                                             "token": [token]}})
+            j = r.json()
+            code = str(j.get("code", ""))
+            if code == "80200003" and attempt == 0:     # access token expired
+                with _lock:
+                    _hms_tok["t"] = None
+                continue
+            log.info("hms %s -> %s… code=%s %s", payload.get("type"), token[:8], code, j.get("msg", "")[:60])
+            if code == "80300007":                      # invalid / unregistered token
+                with _lock:
+                    if hms.get(user_id, {}).get(device_id) == token:
+                        hms[user_id].pop(device_id, None)
+                        if not hms[user_id]:
+                            hms.pop(user_id, None)
+                        _save_hms()
+            break
+    except Exception as e:
+        log.warning("hms send error %s…: %s", token[:8], e)
+
+
+def send_hms(user_id, payload, ttl="60s"):
+    if not _hms_cfg["secret"]:
+        return 0
+    with _lock:
+        targets = list(hms.get(user_id, {}).items())
+    for dev, tok in targets:
+        threading.Thread(target=_hms_send_one, args=(user_id, dev, tok, payload, ttl), daemon=True).start()
+    return len(targets)
+
+
 def send_voip(user_id, payload):
     """Fire-and-forget push to all VoIP tokens of user. Returns number of targets."""
+    n_hms = send_hms(user_id, payload, "60s" if payload.get("type") == "incoming" else "30s")
     if not _apns_key or not APNS_KEY_ID:
-        return 0
+        return n_hms
     with _lock:
         targets, seen = [], set()
         for dev, tok in devices.get(user_id, {}).items():
@@ -244,7 +337,7 @@ def send_voip(user_id, payload):
                 targets.append((dev, tok))
     for dev, tok in targets:
         threading.Thread(target=_send_one, args=(user_id, dev, tok, payload), daemon=True).start()
-    return len(targets)
+    return len(targets) + n_hms
 
 
 # ---------------------------------------------------------------- Element Call (MatrixRTC) bridge
@@ -720,8 +813,26 @@ def device():
                 if not devices[uid]:
                     devices.pop(uid, None)
                 _save_devices()
+            if hms.get(uid, {}).pop(dev, None) is not None:
+                if not hms[uid]:
+                    hms.pop(uid, None)
+                _save_hms()
         return jsonify({"ok": True})
     b0 = body()
+    ht = str(b0.get("hms_token", "")).strip()
+    if ht and re.match(r"^[A-Za-z0-9_\-:.=]{20,400}$", ht):
+        with _lock:
+            for u in list(hms):
+                for d in list(hms[u]):
+                    if hms[u][d] == ht and (u, d) != (uid, dev):
+                        del hms[u][d]
+                if not hms[u]:
+                    del hms[u]
+            hms.setdefault(uid, {})[dev] = ht
+            _save_hms()
+        log.info("hms token registered %s/%s %s…", uid, dev, ht[:8])
+        if not b0.get("voip_token"):
+            return jsonify({"ok": True})
     tok = str(b0.get("voip_token", "")).strip().lower()
     if not re.match(r"^[0-9a-f]{16,200}$", tok):
         return err(400, "bad_token")

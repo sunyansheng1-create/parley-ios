@@ -338,6 +338,7 @@ object Matrix {
         Notifier.ensureChannels(ctx)
         KeepAliveService.start(ctx)
         Calls.registerDevice()
+        Hms.fetchToken(ctx)
         scope.launch { loadMyProfile() }
     }
 

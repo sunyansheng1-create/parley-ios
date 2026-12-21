@@ -89,7 +89,9 @@ object Calls {
                 id = java.util.UUID.randomUUID().toString().replace("-", "") + java.util.UUID.randomUUID().toString().replace("-", "").take(16)
                 prefs.edit().putString("device", id).apply()
             }
-            api("/device", body = JSONObject().put("voip_token", id).put("android", true), timeoutMs = 10000)
+            val body = JSONObject().put("voip_token", id).put("android", true)
+            Hms.token(ctx)?.let { body.put("hms_token", it) }
+            api("/device", body = body, timeoutMs = 10000)
         }
     }
 

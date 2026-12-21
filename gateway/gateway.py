@@ -74,6 +74,48 @@ def send_apns(pushkey: str, env: str, payload: dict, prio_high: bool, collapse_i
     return r.status_code, reason
 
 
+# ---- Huawei Push Kit (Android on Huawei): data message that only wakes the app up.
+_hms = {"app": "", "id": "", "secret": "", "tok": None, "exp": 0.0}
+try:
+    for _ln in open(os.environ.get("HMS_ENV_PATH", "/etc/parley-gateway/hms.env")):
+        if "=" in _ln and not _ln.startswith("#"):
+            _k, _v = _ln.strip().split("=", 1)
+            _hms[{"HMS_APP_ID": "app", "HMS_CLIENT_ID": "id", "HMS_CLIENT_SECRET": "secret"}.get(_k, "_")] = _v
+except Exception:
+    log.warning("HMS config not readable; Huawei push disabled")
+HMS_RE = re.compile(r"^[A-Za-z0-9_\-:.=]{20,400}$")
+
+
+def send_hms(pushkey: str, payload: dict) -> str:
+    """Returns '' on success, 'reject' if the token is dead, else an error text."""
+    for attempt in (1, 2):
+        with _lock:
+            tok = _hms["tok"] if time.time() < _hms["exp"] - 120 else None
+        if tok is None:
+            r = _client.post("https://oauth-login.cloud.huawei.com/oauth2/v3/token",
+                             data={"grant_type": "client_credentials", "client_id": _hms["id"],
+                                   "client_secret": _hms["secret"]})
+            j = r.json()
+            tok = j["access_token"]
+            with _lock:
+                _hms["tok"], _hms["exp"] = tok, time.time() + float(j.get("expires_in", 3600))
+        r = _client.post("https://push-api.cloud.huawei.com/v1/%s/messages:send" % _hms["app"],
+                         headers={"Authorization": "Bearer " + tok},
+                         json={"validate_only": False,
+                               "message": {"data": json.dumps(payload),
+                                           "android": {"urgency": "HIGH", "ttl": "300s"},
+                                           "token": [pushkey]}})
+        code = str(r.json().get("code", ""))
+        if code == "80200003" and attempt == 1:
+            with _lock:
+                _hms["tok"] = None
+            continue
+        if code == "80000000":
+            return ""
+        return "reject" if code == "80300007" else code
+    return "retry"
+
+
 @app.get("/_matrix/push/v1/health")
 def health():
     return "ok"
@@ -104,6 +146,20 @@ def notify():
     for d in devices:
         pushkey = str(d.get("pushkey", ""))
         app_id = str(d.get("app_id", ""))
+        if app_id.endswith(".hms"):
+            if not HMS_RE.match(pushkey) or not _hms["secret"]:
+                rejected.append(pushkey)
+                continue
+            try:
+                res = send_hms(pushkey, {"type": "msg", "room_id": n.get("room_id"), "event_id": n.get("event_id")})
+            except Exception as e:
+                log.warning("hms error for %s…: %s", pushkey[:8], e)
+                failed += 1
+                continue
+            log.info("hms %s… -> %s", pushkey[:8], res or "ok")
+            if res == "reject":
+                rejected.append(pushkey)
+            continue
         if not PUSHKEY_RE.match(pushkey):
             log.info("reject malformed pushkey")
             rejected.append(pushkey)
