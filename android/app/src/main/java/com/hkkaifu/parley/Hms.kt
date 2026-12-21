@@ -25,7 +25,15 @@ object Hms {
     fun status(ctx: Context): String {
         val p = prefs(ctx)
         val t = p.getString("token", null)
-        return if (t != null) "华为推送：已注册" else "华为推送：未注册（${p.getString("err", "尚未尝试")}）"
+        val base = if (t != null) "华为推送：已注册" else "华为推送：未注册（${p.getString("err", "尚未尝试")}）"
+        val last = p.getString("last", null)
+        return if (last != null) "$base\n最近一次：$last" else "$base\n还没有收到过推送"
+    }
+
+    /** Remember the last thing a push did (shown in the background-settings dialog, for diagnosis). */
+    fun note(ctx: Context, text: String) {
+        val at = java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
+        prefs(ctx).edit().putString("last", "$at $text").apply()
     }
 
     /** Ask HMS Core for a push token (needs the network and Huawei Mobile Services on the phone). */
@@ -84,8 +92,24 @@ class HmsService : HmsMessageService() {
         val ctx = applicationContext
         val data = runCatching { JSONObject(message?.data ?: "{}") }.getOrDefault(JSONObject())
         val type = data.optString("type")
+        Hms.note(ctx, "收到推送 $type")
         if (!ctx.getSharedPreferences("session", Context.MODE_PRIVATE).contains("s")) return
-        KeepAliveService.start(ctx)
+        // Keep the CPU awake while we handle this (Huawei freezes the process right after the callback).
+        runCatching {
+            ctx.getSystemService(android.os.PowerManager::class.java)
+                .newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "parley:hms").acquire(30_000)
+        }
+        Notifier.ensureChannels(ctx)
+        if (type == "incoming") {
+            // Ring right away, straight from the push payload: no need to wait for the Matrix session.
+            val name = data.optString("caller_name").ifEmpty { Config.shortName(data.optString("caller_id")) }
+            Notifier.incomingCall(ctx, name)
+            Hms.note(ctx, "已弹出来电通知 $name")
+        } else if (type == "cancel") {
+            Notifier.cancelCall(ctx)
+            Hms.note(ctx, "对方已取消来电")
+        }
+        runCatching { KeepAliveService.start(ctx) }
         Matrix.scope.launch {
             // The process may have just been started by this push: wait for the session to come up.
             var waited = 0

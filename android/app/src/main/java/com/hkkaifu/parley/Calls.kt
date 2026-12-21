@@ -122,8 +122,7 @@ object Calls {
     private fun onIncoming(id: String, callerId: String, name: String) {
         begin(id, outgoing = false, who = callerId, name = name)
         phase.value = CallPhase.Incoming
-        startRing()
-        Notifier.incomingCall(ctx, peerName.value)
+        Notifier.incomingCall(ctx, peerName.value)     // the system rings (insistent notification sound)
     }
 
     fun answer() {

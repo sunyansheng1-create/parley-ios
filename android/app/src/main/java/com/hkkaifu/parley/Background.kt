@@ -24,7 +24,7 @@ import kotlinx.coroutines.launch
 /** All notifications of the app. */
 object Notifier {
     const val CH_MSG = "messages"
-    const val CH_CALL = "calls"
+    const val CH_CALL = "calls2"
     const val CH_SVC = "service2"
     const val ID_SVC = 1
     const val ID_CALL = 2001
@@ -33,10 +33,21 @@ object Notifier {
         if (Build.VERSION.SDK_INT < 26) return
         val nm = ctx.getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CH_MSG, "消息", NotificationManager.IMPORTANCE_HIGH))
+        runCatching { nm.deleteNotificationChannel("calls") }
         nm.createNotificationChannel(
             NotificationChannel(CH_CALL, "来电", NotificationManager.IMPORTANCE_HIGH).apply {
-                setSound(null, null)          // the call manager rings by itself
-                enableVibration(false)
+                // The system itself plays (and loops, see FLAG_INSISTENT) the ringtone: it keeps ringing even
+                // when the phone freezes our process in the background.
+                setSound(
+                    android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_RINGTONE),
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+                )
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0, 800, 700, 800, 700)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                setBypassDnd(true)
             }
         )
         nm.createNotificationChannel(NotificationChannel(CH_SVC, "后台运行", NotificationManager.IMPORTANCE_LOW))
@@ -96,7 +107,10 @@ object Notifier {
             .setAutoCancel(false)
             .setFullScreenIntent(full, true)
             .setContentIntent(full)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setTimeoutAfter(60_000)
             .build()
+        n.flags = n.flags or Notification.FLAG_INSISTENT or Notification.FLAG_NO_CLEAR
         runCatching { NotificationManagerCompat.from(ctx).notify(ID_CALL, n) }
     }
 

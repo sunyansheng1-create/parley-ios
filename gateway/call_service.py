@@ -176,16 +176,35 @@ def display_name(uid):
 
 
 # ---------------------------------------------------------------- livekit
-def livekit_token(user_id, name, room):
+def livekit_token(user_id, name, room, key=None, secret=None):
     now = int(time.time())
     claims = {
-        "iss": LK_KEY, "sub": user_id, "name": name,
+        "iss": key or LK_KEY, "sub": user_id, "name": name,
         "nbf": now - 10, "exp": now + 7200,
         "video": {"room": room, "roomJoin": True, "canPublish": True,
                   "canSubscribe": True, "canPublishData": True},
     }
-    t = jwt.encode(claims, LK_SECRET, algorithm="HS256")
+    t = jwt.encode(claims, secret or LK_SECRET, algorithm="HS256")
     return t.decode() if isinstance(t, bytes) else t
+
+
+# Native Parley<->Parley calls use a second LiveKit (on Aliyun, reachable from mainland China);
+# the BWH one is still used for the Element Call bridge.
+_lk2 = {"url": "", "key": "", "secret": ""}
+try:
+    for _ln in open(os.environ.get("LK2_ENV_PATH", "/etc/parley-gateway/lk2.env")):
+        if "=" in _ln and not _ln.startswith("#"):
+            _k, _v = _ln.strip().split("=", 1)
+            _lk2[{"LK2_URL": "url", "LK2_KEY": "key", "LK2_SECRET": "secret"}.get(_k, "_")] = _v
+except Exception:
+    pass
+
+
+def native_livekit(user_id, name, room):
+    """(url, token) for a native call."""
+    if _lk2["url"] and _lk2["key"] and _lk2["secret"]:
+        return _lk2["url"], livekit_token(user_id, name, room, _lk2["key"], _lk2["secret"])
+    return LIVEKIT_URL, livekit_token(user_id, name, room)
 
 
 # ---------------------------------------------------------------- APNs VoIP
@@ -893,8 +912,9 @@ def invite():
         n = send_voip(callee, {"type": "incoming", "call_id": cid, "caller_id": uid,
                                "caller_name": name})
     log.info("invite %s: %s -> %s push_targets=%d", cid[:8], uid, callee, n)
-    return jsonify({"call_id": cid, "livekit_url": LIVEKIT_URL,
-                    "token": livekit_token(uid, name, cid),
+    lk_url, lk_tok = native_livekit(uid, name, cid)
+    return jsonify({"call_id": cid, "livekit_url": lk_url,
+                    "token": lk_tok,
                     "push": "sent" if n else "none"})
 
 
@@ -983,7 +1003,8 @@ def accept(cid):
         _bridge_join_async(c, uid, request.ident[1] or "PARLEY")
         return jsonify({"livekit_url": LIVEKIT_URL, "token": bridge_tok})
     name = display_name(uid)
-    return jsonify({"livekit_url": LIVEKIT_URL, "token": livekit_token(uid, name, cid)})
+    lk_url, lk_tok = native_livekit(uid, name, cid)
+    return jsonify({"livekit_url": lk_url, "token": lk_tok})
 
 
 @app.post("/v1/<cid>/decline")
