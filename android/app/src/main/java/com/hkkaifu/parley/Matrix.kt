@@ -22,6 +22,7 @@ import org.matrix.rustcomponents.sdk.LogLevel
 import org.matrix.rustcomponents.sdk.Membership
 import org.matrix.rustcomponents.sdk.MessageType
 import org.matrix.rustcomponents.sdk.MsgLikeKind
+import org.matrix.rustcomponents.sdk.ProfileDetails
 import org.matrix.rustcomponents.sdk.Room
 import org.matrix.rustcomponents.sdk.RoomListEntriesDynamicFilterKind
 import org.matrix.rustcomponents.sdk.RoomListEntriesListener
@@ -58,6 +59,11 @@ data class RoomRow(
     val unread: Long,
     val isInvite: Boolean,
     val isDirect: Boolean,
+    val avatarUrl: String? = null,
+    val peerId: String? = null,
+    val lastIsOwn: Boolean = false,
+    val lastSender: String = "",
+    val members: Int = 0,
 )
 
 object Config {
@@ -307,6 +313,8 @@ object Matrix {
     }
 
     suspend fun logout() {
+        runCatching { Calls.unregisterDevice() }
+        KeepAliveService.stop(ctx)
         refreshJob?.cancel()
         runCatching { syncService?.stop() }
         syncService = null
@@ -327,7 +335,15 @@ object Matrix {
         userId.value = runCatching { c.userId() }.getOrDefault("")
         phase.value = Phase.LoggedIn
         startSync()
+        Notifier.ensureChannels(ctx)
+        KeepAliveService.start(ctx)
+        Calls.registerDevice()
+        scope.launch { loadMyProfile() }
     }
+
+    /** Set by a notification tap: the room the UI should open. */
+    val pendingRoom = MutableStateFlow<String?>(null)
+    val showGuide = MutableStateFlow(false)
 
     // ---------------------------------------------------------------- sync + room list
 
@@ -404,6 +420,7 @@ object Matrix {
             }
             out.sortByDescending { it.ts }
             rooms.value = out
+            runCatching { notifyNew(out) }
             // One-to-one invites are accepted automatically, like adding a friend.
             for (r in out) {
                 if (r.isInvite && r.isDirect && autoJoined.add(r.id)) runCatching { roomsById[r.id]?.join() }
@@ -415,12 +432,18 @@ object Matrix {
         val info = try { room.roomInfo() } catch (e: Exception) { return null }
         var last = ""
         var ts = 0L
+        var own = false
+        var sender = ""
         when (val l = room.latestEvent()) {
-            is LatestEventValue.Remote -> { last = describe(l.content); ts = l.timestamp.toLong() }
-            is LatestEventValue.Local -> { last = describe(l.content); ts = l.timestamp.toLong() }
+            is LatestEventValue.Remote -> {
+                last = describe(l.content); ts = l.timestamp.toLong(); own = l.isOwn
+                sender = (l.profile as? ProfileDetails.Ready)?.displayName ?: Config.shortName(l.sender)
+            }
+            is LatestEventValue.Local -> { last = describe(l.content); ts = l.timestamp.toLong(); own = true }
             is LatestEventValue.RemoteInvite -> last = "邀请你加入"
             else -> {}
         }
+        val hero = if (info.isDirect) info.heroes.firstOrNull() else null
         return RoomRow(
             id = info.id,
             name = info.displayName ?: info.rawName ?: info.id,
@@ -429,8 +452,61 @@ object Matrix {
             unread = info.notificationCount.toLong(),
             isInvite = info.membership == Membership.INVITED,
             isDirect = info.isDirect,
+            avatarUrl = info.avatarUrl ?: hero?.avatarUrl,
+            peerId = hero?.userId,
+            lastIsOwn = own,
+            lastSender = sender,
+            members = info.joinedMembersCount.toInt(),
         )
     }
+
+    // ---------------------------------------------------------------- notifications
+
+    /** Room currently shown on screen (no notification for it) and whether the app is in front. */
+    @Volatile var openRoomId: String? = null
+    @Volatile var appVisible: Boolean = false
+    private val notifiedTs = ConcurrentHashMap<String, Long>()
+    private var notifiedLoaded = false
+
+    private fun loadNotified() {
+        if (notifiedLoaded) return
+        notifiedLoaded = true
+        runCatching {
+            val o = JSONObject(ctx.getSharedPreferences("notified", Context.MODE_PRIVATE).getString("m", "{}") ?: "{}")
+            for (k in o.keys()) notifiedTs[k] = o.getLong(k)
+        }
+    }
+
+    private fun saveNotified() {
+        val o = JSONObject()
+        for ((k, v) in notifiedTs) o.put(k, v)
+        ctx.getSharedPreferences("notified", Context.MODE_PRIVATE).edit().putString("m", o.toString()).apply()
+    }
+
+    private fun notifyNew(rows: List<RoomRow>) {
+        loadNotified()
+        var changed = false
+        val first = notifiedTs.isEmpty()
+        for (r in rows) {
+            if (r.isInvite || r.ts <= 0) continue
+            val prev = notifiedTs[r.id]
+            if (prev == null || r.ts > prev) {
+                notifiedTs[r.id] = r.ts
+                changed = true
+                val seen = appVisible && openRoomId == r.id
+                if (prev != null && !first && !r.lastIsOwn && r.unread > 0 && !seen) {
+                    val body = if (r.isDirect || r.lastSender.isEmpty()) r.last else "${r.lastSender}: ${r.last}"
+                    Notifier.message(ctx, r.id, r.name, body)
+                }
+            }
+            if (isOnScreen(r)) Notifier.cancelRoom(ctx, r.id)
+        }
+        if (changed) saveNotified()
+    }
+
+    private fun isOnScreen(r: RoomRow) = appVisible && openRoomId == r.id
+
+    fun accessToken(): String? = loadSession()?.first?.accessToken
 
     fun room(id: String): Room? = roomsById[id] ?: runCatching { client?.getRoom(id) }.getOrNull()
 
@@ -455,6 +531,49 @@ object Matrix {
         )
         runCatching { c.awaitRoomRemoteEcho(id) }
         return id
+    }
+
+    suspend fun createGroup(name: String, members: List<String>): String {
+        val c = client ?: throw IllegalStateException("尚未登录")
+        val id = c.createRoom(
+            CreateRoomParameters(
+                name = name.trim(),
+                topic = null,
+                isEncrypted = false,
+                isDirect = false,
+                visibility = RoomVisibility.Private,
+                preset = RoomPreset.PRIVATE_CHAT,
+                invite = members.map { Config.fullUserId(it) }.filter { it != userId.value },
+            )
+        )
+        runCatching { c.awaitRoomRemoteEcho(id) }
+        return id
+    }
+
+    suspend fun declineInvite(id: String) {
+        runCatching { room(id)?.leave() }
+    }
+
+    val myName = MutableStateFlow("")
+    val myAvatar = MutableStateFlow<String?>(null)
+
+    suspend fun loadMyProfile() {
+        val c = client ?: return
+        runCatching {
+            val p = c.getProfile(c.userId())
+            myName.value = p.displayName ?: Config.shortName(userId.value)
+            myAvatar.value = p.avatarUrl
+        }
+    }
+
+    suspend fun setMyName(name: String) {
+        runCatching { client?.setDisplayName(name.trim()) }
+        loadMyProfile()
+    }
+
+    suspend fun setMyAvatar(mime: String, bytes: ByteArray) {
+        runCatching { client?.uploadAvatar(mime, bytes) }
+        loadMyProfile()
     }
 
     // ---------------------------------------------------------------- sign-up over the plain Matrix API

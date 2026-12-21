@@ -237,6 +237,8 @@ def send_voip(user_id, payload):
     with _lock:
         targets, seen = [], set()
         for dev, tok in devices.get(user_id, {}).items():
+            if tok.startswith("android:"):
+                continue                      # no push for Android: it polls /pending
             if tok not in seen:
                 seen.add(tok)
                 targets.append((dev, tok))
@@ -719,9 +721,13 @@ def device():
                     devices.pop(uid, None)
                 _save_devices()
         return jsonify({"ok": True})
-    tok = str(body().get("voip_token", "")).strip().lower()
+    b0 = body()
+    tok = str(b0.get("voip_token", "")).strip().lower()
     if not re.match(r"^[0-9a-f]{16,200}$", tok):
         return err(400, "bad_token")
+    if b0.get("android"):
+        # Android has no APNs token: it polls /pending while its foreground service runs.
+        tok = "android:" + tok
     with _lock:
         # One phone = one VoIP token. Re-installs / account switches leave stale (user, device)
         # entries with the same token, which made every call ring the phone several times.
