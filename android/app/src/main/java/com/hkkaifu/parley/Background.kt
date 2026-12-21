@@ -25,7 +25,7 @@ import kotlinx.coroutines.launch
 object Notifier {
     const val CH_MSG = "messages"
     const val CH_CALL = "calls"
-    const val CH_SVC = "service"
+    const val CH_SVC = "service2"
     const val ID_SVC = 1
     const val ID_CALL = 2001
 
@@ -39,7 +39,7 @@ object Notifier {
                 enableVibration(false)
             }
         )
-        nm.createNotificationChannel(NotificationChannel(CH_SVC, "后台运行", NotificationManager.IMPORTANCE_MIN))
+        nm.createNotificationChannel(NotificationChannel(CH_SVC, "后台运行", NotificationManager.IMPORTANCE_LOW))
     }
 
     private fun openApp(ctx: Context, roomId: String?, call: Boolean = false): PendingIntent {
@@ -60,7 +60,7 @@ object Notifier {
             .setContentTitle("Parley 正在运行")
             .setContentText("保持连接，以便及时收到消息和来电")
             .setOngoing(true)
-            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(openApp(ctx, null))
             .build()
 
@@ -105,59 +105,3 @@ object Notifier {
     }
 }
 
-/** Keeps the process alive in the background: Matrix sync keeps running and incoming calls are polled. */
-class KeepAliveService : Service() {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var loop: Job? = null
-
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    override fun onCreate() {
-        super.onCreate()
-        Notifier.ensureChannels(this)
-        val n = Notifier.serviceNotification(this)
-        try {
-            if (Build.VERSION.SDK_INT >= 34) {
-                startForeground(Notifier.ID_SVC, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING)
-            } else {
-                startForeground(Notifier.ID_SVC, n)
-            }
-        } catch (e: Exception) {
-            stopSelf()
-            return
-        }
-        loop = scope.launch {
-            while (true) {
-                if (Matrix.phase.value == Phase.LoggedIn) Calls.pollPending()
-                delay(2000)
-            }
-        }
-    }
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
-
-    override fun onDestroy() {
-        loop?.cancel()
-        scope.coroutineContext[Job]?.cancel()
-        super.onDestroy()
-    }
-
-    companion object {
-        fun start(ctx: Context) {
-            runCatching { ContextCompat.startForegroundService(ctx, Intent(ctx, KeepAliveService::class.java)) }
-        }
-
-        fun stop(ctx: Context) {
-            runCatching { ctx.stopService(Intent(ctx, KeepAliveService::class.java)) }
-        }
-    }
-}
-
-class BootReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent) {
-        // The Application object (and with it the stored session) is created before this runs.
-        if (context.getSharedPreferences("session", Context.MODE_PRIVATE).contains("s")) {
-            KeepAliveService.start(context)
-        }
-    }
-}

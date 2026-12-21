@@ -442,6 +442,10 @@ fun BackgroundGuideDialog(onDismiss: () -> Unit) {
                     "安卓手机没有苹果那样的系统推送，Parley 靠后台常驻来收消息和来电。请依次打开下面几项，否则锁屏或切走应用后可能收不到：",
                     modifier = Modifier.padding(bottom = 8.dp),
                 )
+                Text(
+                    Diag.summary(ctx), color = Color(0xFF6B7280),
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
                 TextButton(onClick = {
                     go(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${ctx.packageName}")))
                 }) { Text("1. 允许后台运行（忽略电池优化）") }
