@@ -127,11 +127,11 @@ jobs:
         run: |
           mkdir -p ~/.ssh
           printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
-          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf '%s\n' '47.74.40.93 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILGRXyU47O76lVNO/W1v9FBQ5OGrGIYGDGcuknqj67G2' > ~/.ssh/known_hosts
           # ipa first, built.json last (it is what flips the page to "ready")
-          scp -i ~/.ssh/deploy_key dist/Parley.ipa dist/manifest.plist parleydeploy@74.82.193.227:/var/www/im/dl/
-          scp -i ~/.ssh/deploy_key dist/debug.txt parleydeploy@74.82.193.227:/var/www/im/dl/ || true
-          scp -i ~/.ssh/deploy_key dist/built.json parleydeploy@74.82.193.227:/var/www/im/dl/
+          scp -i ~/.ssh/deploy_key dist/Parley.ipa dist/manifest.plist parleydeploy@47.74.40.93:/var/www/im/dl/
+          scp -i ~/.ssh/deploy_key dist/debug.txt parleydeploy@47.74.40.93:/var/www/im/dl/ || true
+          scp -i ~/.ssh/deploy_key dist/built.json parleydeploy@47.74.40.93:/var/www/im/dl/
       - name: Cleanup
         if: always()
         run: rm -rf "$RUNNER_TEMP/asc" ~/.ssh/deploy_key
