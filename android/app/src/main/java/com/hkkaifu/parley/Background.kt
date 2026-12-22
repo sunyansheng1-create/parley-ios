@@ -24,7 +24,7 @@ import kotlinx.coroutines.launch
 /** All notifications of the app. */
 object Notifier {
     const val CH_MSG = "messages"
-    const val CH_CALL = "calls2"
+    const val CH_CALL = "calls3"
     const val CH_SVC = "service2"
     const val ID_SVC = 1
     const val ID_CALL = 2001
@@ -34,12 +34,15 @@ object Notifier {
         val nm = ctx.getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CH_MSG, "消息", NotificationManager.IMPORTANCE_HIGH))
         runCatching { nm.deleteNotificationChannel("calls") }
+        runCatching { nm.deleteNotificationChannel("calls2") }
         nm.createNotificationChannel(
             NotificationChannel(CH_CALL, "来电", NotificationManager.IMPORTANCE_HIGH).apply {
-                // The system itself plays (and loops, see FLAG_INSISTENT) the ringtone: it keeps ringing even
-                // when the phone freezes our process in the background.
+                // The system itself plays the ringtone (a 30 s tone shipped with the app, looped by FLAG_INSISTENT
+                // when we post the notification): it keeps ringing even when the phone freezes our process, and it
+                // is also what a Huawei Push *notification message* uses when the app is not running at all.
+                description = "语音来电提醒"
                 setSound(
-                    android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_RINGTONE),
+                    android.net.Uri.parse("android.resource://" + ctx.packageName + "/" + R.raw.ring),
                     android.media.AudioAttributes.Builder()
                         .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
                         .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
@@ -95,8 +98,16 @@ object Notifier {
         NotificationManagerCompat.from(ctx).cancel(roomId.hashCode())
     }
 
+    /** The dedicated call screen: declared show-when-locked + turn-screen-on, so it can appear over the lock screen. */
+    private fun openCall(ctx: Context): PendingIntent {
+        val i = Intent(ctx, CallActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NO_USER_ACTION
+        }
+        return PendingIntent.getActivity(ctx, 8, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+    }
+
     fun incomingCall(ctx: Context, caller: String) {
-        val full = openApp(ctx, null, call = true)
+        val full = openCall(ctx)
         val n = NotificationCompat.Builder(ctx, CH_CALL)
             .setSmallIcon(android.R.drawable.stat_sys_phone_call)
             .setContentTitle(caller)

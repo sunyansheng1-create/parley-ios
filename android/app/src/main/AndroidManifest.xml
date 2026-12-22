@@ -38,6 +38,17 @@
             </intent-filter>
         </activity>
 
+        <!-- Call screen: may appear over the lock screen and light up the display (full-screen intent target). -->
+        <activity
+            android:name=".CallActivity"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:theme="@style/Theme.Parley" />
+
         <service
             android:name=".KeepAliveService"
             android:exported="false"

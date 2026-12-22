@@ -331,6 +331,43 @@ def _hms_send_one(user_id, device_id, token, payload, ttl):
         log.warning("hms send error %s…: %s", token[:8], e)
 
 
+def _hms_notify_call(user_id, device_id, token, payload, ttl):
+    """Huawei *notification message* for an incoming call.
+
+    A data message only reaches the app if Huawei lets the process run; with the screen off it often does not. A
+    notification message is shown (and played, with the sound of the app's local channel "calls3") by the system
+    itself, whether or not the app process exists. The app posts a notification with the same id when it does wake up,
+    which then replaces this one (and rings in a loop)."""
+    name = payload.get("caller_name") or "Parley"
+    notif = {"title": name, "body": "Parley 语音来电", "channel_id": "calls3", "importance": "HIGH",
+             "visibility": "PUBLIC", "notify_id": 2001, "auto_clear": 45000, "foreground_show": False,
+             "click_action": {"type": 3}}
+    try:
+        for with_category in (True, False):
+            android = {"urgency": "HIGH", "ttl": ttl, "notification": notif}
+            if with_category:
+                android["category"] = "VOIP"      # only honoured once Huawei granted the self-classification right
+            for attempt in range(2):
+                at = _hms_access_token()
+                r = _http.post("https://push-api.cloud.huawei.com/v1/%s/messages:send" % _hms_cfg["app"],
+                               headers={"Authorization": "Bearer " + at},
+                               json={"validate_only": False,
+                                     "message": {"android": android, "token": [token]}})
+                j = r.json()
+                code = str(j.get("code", ""))
+                if code == "80200003" and attempt == 0:
+                    with _lock:
+                        _hms_tok["t"] = None
+                    continue
+                break
+            log.info("hms notify incoming -> %s… category=%s code=%s %s", token[:8], with_category, code,
+                     j.get("msg", "")[:80])
+            if code == "80000000" or code == "80300007":
+                break
+    except Exception as e:
+        log.warning("hms notify error %s…: %s", token[:8], e)
+
+
 def send_hms(user_id, payload, ttl="60s"):
     if not _hms_cfg["secret"]:
         return 0
@@ -338,6 +375,8 @@ def send_hms(user_id, payload, ttl="60s"):
         targets = list(hms.get(user_id, {}).items())
     for dev, tok in targets:
         threading.Thread(target=_hms_send_one, args=(user_id, dev, tok, payload, ttl), daemon=True).start()
+        if payload.get("type") == "incoming":
+            threading.Thread(target=_hms_notify_call, args=(user_id, dev, tok, payload, ttl), daemon=True).start()
     return len(targets)
 
 

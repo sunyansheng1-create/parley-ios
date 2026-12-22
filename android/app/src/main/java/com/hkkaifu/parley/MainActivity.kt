@@ -74,6 +74,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         handleIntent(intent)
+        Notifier.ensureChannels(this)
         if (Build.VERSION.SDK_INT >= 33) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
@@ -418,54 +419,133 @@ fun ProfileDialog(onDismiss: () -> Unit) {
     )
 }
 
+/**
+ * Starts system settings screens one after another. Huawei/HarmonyOS often accepts an intent and then closes the page
+ * at once ("flash back"), or does not know it at all: in both cases the next, more general screen is opened.
+ */
+private class IntentChain(val ctx: Context) {
+    private var queue: List<Intent> = emptyList()
+    private var at = 0L
+
+    fun run(list: List<Intent>) { queue = list; next() }
+
+    private fun next() {
+        while (queue.isNotEmpty()) {
+            val i = queue.first()
+            queue = queue.drop(1)
+            try {
+                ctx.startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                at = System.currentTimeMillis()
+                return
+            } catch (_: Throwable) { /* not available on this phone: try the next one */ }
+        }
+    }
+
+    /** Back in the app: if the page we opened closed within a moment, it did not really work. */
+    fun onResume() {
+        if (queue.isNotEmpty() && System.currentTimeMillis() - at < 1800) next() else queue = emptyList()
+    }
+}
+
 /** Android phones (Huawei, Xiaomi, OPPO…) kill background apps; these switches keep messages and calls coming. */
 @Composable
 fun BackgroundGuideDialog(onDismiss: () -> Unit) {
     val ctx = LocalContext.current
-    fun go(i: Intent) {
-        try { ctx.startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-        catch (e: Exception) {
-            runCatching {
-                ctx.startActivity(
-                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}"))
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                )
-            }
+    val chain = remember { IntentChain(ctx) }
+    var tick by remember { mutableStateOf(0) }
+    val pkg = ctx.packageName
+    val pkgUri = Uri.parse("package:$pkg")
+
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        val owner = ctx as? ComponentActivity
+        val obs = androidx.lifecycle.LifecycleEventObserver { _, e ->
+            if (e == androidx.lifecycle.Lifecycle.Event.ON_RESUME) { chain.onResume(); tick++ }
         }
+        owner?.lifecycle?.addObserver(obs)
+        onDispose { owner?.lifecycle?.removeObserver(obs) }
     }
+
+    fun appDetails() = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri)
+    fun hw(cls: String) = Intent().setComponent(ComponentName("com.huawei.systemmanager", cls))
+
+    // Current state, re-read every time we come back from a settings page (tick).
+    val refreshed = tick   // reading it makes this block re-run after every return from a settings page
+    val pm = ctx.getSystemService(android.os.PowerManager::class.java)
+    val nm = ctx.getSystemService(android.app.NotificationManager::class.java)
+    val battery = runCatching { pm.isIgnoringBatteryOptimizations(pkg) }.getOrDefault(false)
+    val notif = androidx.core.app.NotificationManagerCompat.from(ctx).areNotificationsEnabled()
+    val chImp = if (Build.VERSION.SDK_INT >= 26)
+        runCatching { nm.getNotificationChannel(Notifier.CH_CALL)?.importance }.getOrNull() else null
+    val chOk = notif && (chImp == null || chImp >= android.app.NotificationManager.IMPORTANCE_HIGH)
+    val fsi = if (Build.VERSION.SDK_INT >= 34) runCatching { nm.canUseFullScreenIntent() }.getOrDefault(true) else true
+    fun mark(ok: Boolean) = if (ok) "  ✓已开启" else "  ✗未开启"
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("让消息和来电不漏接") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(
-                    "安卓手机没有苹果那样的系统推送，Parley 靠后台常驻来收消息和来电。请依次打开下面几项，否则锁屏或切走应用后可能收不到：",
+                    "安卓手机没有苹果那样的系统推送，Parley 靠后台常驻和系统推送来收消息和来电。请依次打开下面几项，否则锁屏或切走应用后可能收不到：",
                     modifier = Modifier.padding(bottom = 8.dp),
                 )
-                Text(
-                    Diag.summary(ctx), color = Color(0xFF6B7280),
-                    modifier = Modifier.padding(bottom = 8.dp),
-                )
+                Text(Diag.summary(ctx), color = Color(0xFF6B7280), modifier = Modifier.padding(bottom = 8.dp))
                 TextButton(onClick = {
-                    go(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${ctx.packageName}")))
-                }) { Text("1. 允许后台运行（忽略电池优化）") }
-                TextButton(onClick = {
-                    val huawei = Intent().setComponent(
-                        ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity")
+                    chain.run(
+                        listOf(
+                            Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkgUri),
+                            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                            hw("com.huawei.systemmanager.power.ui.HwPowerManagerActivity"),
+                            hw("com.huawei.systemmanager.optimize.process.ProtectActivity"),
+                            appDetails(),
+                        )
                     )
-                    go(huawei)
+                }) { Text("1. 允许后台运行（忽略电池优化）" + mark(battery)) }
+                TextButton(onClick = {
+                    chain.run(
+                        listOf(
+                            hw("com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"),
+                            hw("com.huawei.systemmanager.appcontrol.activity.StartupAppControlActivity"),
+                            appDetails(),
+                        )
+                    )
                 }) { Text("2. 华为/荣耀：应用启动管理 → Parley 设为“手动管理”并全开") }
                 TextButton(onClick = {
-                    go(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName))
-                }) { Text("3. 通知设置（允许通知、来电提醒）") }
+                    val l = mutableListOf<Intent>()
+                    if (Build.VERSION.SDK_INT >= 26)
+                        l += Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                            .putExtra(Settings.EXTRA_APP_PACKAGE, pkg).putExtra(Settings.EXTRA_CHANNEL_ID, Notifier.CH_CALL)
+                    l += Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, pkg)
+                    l += appDetails()
+                    chain.run(l)
+                }) { Text("3. 通知设置：允许通知，“来电”选最高重要性、有铃声" + mark(chOk)) }
                 if (Build.VERSION.SDK_INT >= 34) {
                     TextButton(onClick = {
-                        go(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, Uri.parse("package:${ctx.packageName}")))
-                    }) { Text("4. 允许全屏通知（锁屏时显示来电界面）") }
+                        chain.run(
+                            listOf(
+                                Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, pkgUri),
+                                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, pkg),
+                                appDetails(),
+                            )
+                        )
+                    }) { Text("4. 允许全屏通知（锁屏时显示来电界面）" + mark(fsi)) }
                 }
+                TextButton(onClick = { chain.run(listOf(appDetails())) }) { Text("其他：应用详情（电池、自启动、锁屏显示等）") }
+                Text(
+                    "如果点按后系统页面一闪而过，会自动换成更通用的页面；仍不行请手动：设置 → 应用 → Parley → 电池 → 不受限制，通知 → 全屏通知。",
+                    color = Color(0xFF6B7280), modifier = Modifier.padding(top = 4.dp, bottom = 4.dp),
+                )
                 TextButton(onClick = {
-                    go(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}")))
-                }) { Text("其他：应用详情（电池、自启动等）") }
+                    Notifier.ensureChannels(ctx)
+                    Toast.makeText(ctx, "请立即锁屏，约 8 秒后会模拟来电响铃 15 秒", Toast.LENGTH_LONG).show()
+                    Matrix.scope.launch {
+                        kotlinx.coroutines.delay(8000)
+                        Notifier.incomingCall(ctx, "测试来电")
+                        Hms.note(ctx, "本机测试来电")
+                        kotlinx.coroutines.delay(15000)
+                        Notifier.cancelCall(ctx)
+                    }
+                }) { Text("5. 测试来电提醒（锁屏后看是否响铃）") }
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("完成") } },
