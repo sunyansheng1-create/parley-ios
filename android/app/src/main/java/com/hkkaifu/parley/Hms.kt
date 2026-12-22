@@ -27,7 +27,16 @@ object Hms {
         val t = p.getString("token", null)
         val base = if (t != null) "华为推送：已注册" else "华为推送：未注册（${p.getString("err", "尚未尝试")}）"
         val last = p.getString("last", null)
-        return if (last != null) "$base\n最近一次：$last" else "$base\n还没有收到过推送"
+        val core = runCatching {
+            val i = ctx.packageManager.getPackageInfo("com.huawei.hwid", 0)
+            i.versionName ?: "?"
+        }.getOrDefault("未找到")
+        val notif = runCatching {
+            androidx.core.app.NotificationManagerCompat.from(ctx).areNotificationsEnabled()
+        }.getOrDefault(true)
+        val tail = if (t != null) "，令牌尾号 ${t.takeLast(6)}" else ""
+        val info = "\nHMS Core：$core，应用通知：${if (notif) "开" else "关"}$tail"
+        return if (last != null) "$base$info\n最近一次：$last" else "$base$info\n还没有收到过推送"
     }
 
     /** Remember the last thing a push did (shown in the background-settings dialog, for diagnosis). */

@@ -17,6 +17,10 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <queries>
+        <package android:name="com.huawei.hwid" />
+    </queries>
+
     <application
         android:name=".ParleyApp"
         android:allowBackup="false"
