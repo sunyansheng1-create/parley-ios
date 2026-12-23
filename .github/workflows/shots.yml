@@ -1,6 +1,10 @@
 ﻿name: Store screenshots
 on:
   workflow_dispatch:
+    inputs:
+      devices:
+        description: 'devices to run'
+        default: 'iphone ipad'
 concurrency:
   group: shots
   cancel-in-progress: false
@@ -50,6 +54,7 @@ jobs:
           for pair in "iphone:$IPHONE_UDID" "ipad:$IPAD_UDID"; do
             name="${pair%%:*}"; udid="${pair##*:}"
             [ -z "$udid" ] && continue
+            case " ${{ github.event.inputs.devices }} " in *" $name "*) ;; *) continue ;; esac
             xcrun simctl boot "$udid" || true
             xcrun simctl bootstatus "$udid" -b
             xcrun simctl ui "$udid" appearance light || true
@@ -90,4 +95,5 @@ jobs:
           done
           for f in test-*.log; do scp -i ~/.ssh/deploy_key "$f" parleydeploy@47.74.40.93:/var/www/im/dl/shots/ || true; done
           rm -f ~/.ssh/deploy_key
+
 

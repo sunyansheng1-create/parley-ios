@@ -85,19 +85,17 @@ final class ShotsTests: XCTestCase {
         sleep(8)
         shot("1_chats")
 
-        // 3. Settings
-        let gear = app.navigationBars.buttons.element(boundBy: 0)
-        if gear.exists {
-            gear.tap()
-            sleep(2)
-            shot("4_settings")
-            let done = app.buttons["完成"]
-            if done.exists { done.tap() }
-            sleep(2)
-        }
-
-        // 4. Two direct chats
+        // 3. Two direct chats
         openChat("陈思远", shot: "2_chat_chen")
         openChat("苏晴", shot: "3_chat_su")
+
+        // 4. Settings last (the screen stays busy afterwards, so it is not dismissed)
+        let gear = app.navigationBars.buttons.element(boundBy: 0)
+        if gear.waitForExistence(timeout: 20) {
+            gear.tap()
+            sleep(3)
+            shot("4_settings")
+        }
     }
 }
+
