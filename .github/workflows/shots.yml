@@ -23,10 +23,10 @@ jobs:
           import re, os
           t = open("devices.txt").read()
           def pick(pat):
-              m = re.findall(r"^\s+(" + pat + r") \(([0-9A-F-]{36})\)", t, re.M)
+              m = re.findall(r"^\s+(" + pat + r") \(([0-9A-F-]{36})\) \(", t, re.M)
               return m[-1] if m else None
           ph = pick(r"iPhone \d+ Pro Max") or pick(r"iPhone \d+ Plus")
-          pad = pick(r"iPad Pro 13-inch[^()]*")
+          pad = pick(r"iPad Pro 13-inch \(M\d\)") or pick(r"iPad Pro \(12\.9-inch\)[^()]*") or pick(r"iPad Pro 13-inch[^\n]*?")
           print("iPhone:", ph, "iPad:", pad)
           with open(os.environ["GITHUB_ENV"], "a") as f:
               f.write("IPHONE_UDID=%s\n" % (ph[1] if ph else ""))
@@ -42,6 +42,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             | tee build.log | xcpretty || (grep -E "error:" build.log | head -50; exit 1)
       - name: Run screenshot tests
+        timeout-minutes: 30
         env:
           SHOT_PASS: ${{ secrets.SHOT_PASS }}
         run: |
@@ -51,6 +52,10 @@ jobs:
             [ -z "$udid" ] && continue
             xcrun simctl boot "$udid" || true
             xcrun simctl bootstatus "$udid" -b
+            xcrun simctl ui "$udid" appearance light || true
+            xcrun simctl privacy "$udid" grant microphone com.hkkaifu.parley || true
+            xcrun simctl privacy "$udid" grant photos com.hkkaifu.parley || true
+            xcrun simctl privacy "$udid" grant location com.hkkaifu.parley || true
             xcrun simctl status_bar "$udid" override --time 9:41 --batteryState charged --batteryLevel 100 --wifiBars 3 --cellularBars 4 --operatorName "" || true
             export TEST_RUNNER_SHOT_DIR="$PWD/out/$name"
             export TEST_RUNNER_SHOT_USER=parley_review
@@ -60,6 +65,7 @@ jobs:
               -destination "platform=iOS Simulator,id=$udid" \
               -derivedDataPath build \
               -resultBundlePath "out/$name.xcresult" \
+              -test-timeouts-enabled YES -default-test-execution-time-allowance 480 -maximum-test-execution-time-allowance 600 \
               CODE_SIGNING_ALLOWED=NO 2>&1 | tee "test-$name.log" | tail -40 || true
             xcrun simctl shutdown "$udid" || true
           done
@@ -84,3 +90,4 @@ jobs:
           done
           for f in test-*.log; do scp -i ~/.ssh/deploy_key "$f" parleydeploy@47.74.40.93:/var/www/im/dl/shots/ || true; done
           rm -f ~/.ssh/deploy_key
+
