@@ -1,4 +1,4 @@
-name: Parley
+﻿name: Parley
 options:
   bundleIdPrefix: com.hkkaifu
   deploymentTarget:
@@ -78,10 +78,30 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.hkkaifu.parley.nse
+  ParleyUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - ParleyUITests
+    dependencies:
+      - target: Parley
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.hkkaifu.parley.uitests
+        GENERATE_INFOPLIST_FILE: YES
 schemes:
+  ParleyShots:
+    build:
+      targets:
+        Parley: all
+        ParleyUITests: [test]
+    test:
+      targets:
+        - ParleyUITests
   Parley:
     build:
       targets:
         Parley: all
     archive:
       config: Release
+
