@@ -40,16 +40,6 @@ final class ShotsTests: XCTestCase {
         return el.exists
     }
 
-    /// Wait until member names are resolved (raw "@user:server" ids mean profiles are still loading).
-    private func settleNames() {
-        let raw = app.staticTexts.matching(NSPredicate(format: "label CONTAINS '@parley_'"))
-        for _ in 0..<40 {
-            if raw.count == 0 { break }
-            sleep(1)
-        }
-        sleep(2)
-    }
-
     private func back() {
         let b = app.navigationBars.buttons.element(boundBy: 0)
         if b.exists { b.tap() }
@@ -84,7 +74,7 @@ final class ShotsTests: XCTestCase {
         // 3. Group chat
         group.tap()
         sleep(4)
-        settleNames()
+        sleep(16)  // no element queries here: the chat screen can be too busy to answer them
         shot("2_group_chat")
         back()
 
@@ -93,7 +83,7 @@ final class ShotsTests: XCTestCase {
         if dm.waitForExistence(timeout: 10) {
             dm.tap()
             sleep(4)
-            settleNames()
+            sleep(16)  // no element queries here: the chat screen can be too busy to answer them
             shot("3_direct_chat")
             back()
         }
@@ -107,5 +97,6 @@ final class ShotsTests: XCTestCase {
         }
     }
 }
+
 
 
