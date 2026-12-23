@@ -339,7 +339,7 @@ def _hms_notify_call(user_id, device_id, token, payload, ttl):
     itself, whether or not the app process exists. The app posts a notification with the same id when it does wake up,
     which then replaces this one (and rings in a loop)."""
     name = payload.get("caller_name") or "Parley"
-    notif = {"title": name, "body": "Parley 语音来电", "channel_id": "calls3", "importance": "HIGH",
+    notif = {"title": name, "body": "Parley 语音来电", "channel_id": "calls4", "importance": "HIGH",
              "visibility": "PUBLIC", "notify_id": 2001, "auto_clear": 45000, "foreground_show": False,
              "click_action": {"type": 3}}
     try:
@@ -1157,3 +1157,4 @@ def as_ping():
 
 if __name__ == "__main__":
     app.run("127.0.0.1", 5102)
+

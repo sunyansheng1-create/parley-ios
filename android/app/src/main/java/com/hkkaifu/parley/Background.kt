@@ -1,4 +1,4 @@
-package com.hkkaifu.parley
+﻿package com.hkkaifu.parley
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -24,7 +24,7 @@ import kotlinx.coroutines.launch
 /** All notifications of the app. */
 object Notifier {
     const val CH_MSG = "messages"
-    const val CH_CALL = "calls3"
+    const val CH_CALL = "calls4"
     const val CH_SVC = "service2"
     const val ID_SVC = 1
     const val ID_CALL = 2001
@@ -35,6 +35,7 @@ object Notifier {
         nm.createNotificationChannel(NotificationChannel(CH_MSG, "消息", NotificationManager.IMPORTANCE_HIGH))
         runCatching { nm.deleteNotificationChannel("calls") }
         runCatching { nm.deleteNotificationChannel("calls2") }
+        runCatching { nm.deleteNotificationChannel("calls3") }
         nm.createNotificationChannel(
             NotificationChannel(CH_CALL, "来电", NotificationManager.IMPORTANCE_HIGH).apply {
                 // The system itself plays the ringtone (a 30 s tone shipped with the app, looped by FLAG_INSISTENT
@@ -129,4 +130,5 @@ object Notifier {
         NotificationManagerCompat.from(ctx).cancel(ID_CALL)
     }
 }
+
 

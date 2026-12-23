@@ -530,6 +530,11 @@ fun BackgroundGuideDialog(onDismiss: () -> Unit) {
                         )
                     }) { Text("4. 允许全屏通知（锁屏时显示来电界面）" + mark(fsi)) }
                 }
+                Text(
+                    "6. 锁定任务卡片（很重要）：打开“最近任务”，在 Parley 的卡片上向下拉，出现小锁图标即已锁定。" +
+                        "没有锁定时，在最近任务里把 Parley 上划关掉，系统会彻底结束它，之后就收不到来电；锁定后一键清理和上划都不会关掉它。",
+                    color = Color(0xFFB45309), modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                )
                 TextButton(onClick = { chain.run(listOf(appDetails())) }) { Text("其他：应用详情（电池、自启动、锁屏显示等）") }
                 Text(
                     "如果点按后系统页面一闪而过，会自动换成更通用的页面；仍不行请手动：设置 → 应用 → Parley → 电池 → 不受限制，通知 → 全屏通知。",
