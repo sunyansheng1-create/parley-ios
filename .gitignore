@@ -5,3 +5,4 @@ DerivedData/
 *.p8
 secrets/
 __pycache__/
+shots/

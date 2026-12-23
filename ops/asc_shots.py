@@ -17,6 +17,7 @@ for loc in locs:
     lid = loc["id"]; print("locale", loc["attributes"]["locale"])
     sets = asc.api(f"/v1/appStoreVersionLocalizations/{lid}/appScreenshotSets")["data"]
     for dev, dtype in TYPES.items():
+        if os.environ.get("ONLY") and dev != os.environ["ONLY"]: continue
         files = [f for n in ORDER for f in glob.glob(f"shots/{dev}/{n}.png")]
         if not files: continue
         s = next((x for x in sets if x["attributes"]["screenshotDisplayType"] == dtype), None)
@@ -33,4 +34,5 @@ for loc in locs:
             put_chunks(r["attributes"]["uploadOperations"], data)
             asc.api(f"/v1/appScreenshots/{r['id']}", "PATCH", {"data": {"type": "appScreenshots", "id": r["id"], "attributes": {"uploaded": True, "sourceFileChecksum": hashlib.md5(data).hexdigest()}}})
             print("  uploaded", dev, os.path.basename(f))
+
 
