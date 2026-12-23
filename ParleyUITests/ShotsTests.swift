@@ -40,10 +40,24 @@ final class ShotsTests: XCTestCase {
         return el.exists
     }
 
+    /// Tap a point of the screen via SpringBoard: works even when the app itself is too busy to answer queries.
+    private func tapScreen(_ x: Double, _ y: Double) {
+        let sb = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        sb.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y)).tap()
+    }
+
     private func back() {
-        let b = app.navigationBars.buttons.element(boundBy: 0)
-        if b.exists { b.tap() }
-        sleep(1)
+        if UIDevice.current.userInterfaceIdiom == .pad { tapScreen(0.03, 0.04) } else { tapScreen(0.095, 0.088) }
+        sleep(3)
+    }
+
+    private func openChat(_ name: String, shot name2: String) {
+        let row = app.staticTexts[name].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 30), "chat \(name) not in list")
+        row.tap()
+        sleep(10)   // let the history load completely
+        shot(name2)
+        back()
     }
 
     func testShots() throws {
@@ -66,38 +80,24 @@ final class ShotsTests: XCTestCase {
         app.buttons["登录"].tap()
 
         // 2. Room list (wait for the first sync)
-        let group = app.staticTexts["周末徒步小队"].firstMatch
-        XCTAssertTrue(wait(for: group, seconds: 150), "room list did not load")
-        sleep(5)
+        let first = app.staticTexts["陈思远"].firstMatch
+        XCTAssertTrue(wait(for: first, seconds: 150), "room list did not load")
+        sleep(8)
         shot("1_chats")
 
-        // 3. Group chat
-        group.tap()
-        sleep(4)
-        // Stay short in a chat screen: after a few seconds it stops answering element queries.
-        shot("2_group_chat")
-        back()
-
-        // 4. Direct chat
-        let dm = app.staticTexts["陈思远"].firstMatch
-        if dm.waitForExistence(timeout: 10) {
-            dm.tap()
-            sleep(4)
-            // Stay short in a chat screen: after a few seconds it stops answering element queries.
-            shot("3_direct_chat")
-            back()
-        }
-
-        // 5. Settings
+        // 3. Settings
         let gear = app.navigationBars.buttons.element(boundBy: 0)
         if gear.exists {
             gear.tap()
             sleep(2)
             shot("4_settings")
+            let done = app.buttons["完成"]
+            if done.exists { done.tap() }
+            sleep(2)
         }
+
+        // 4. Two direct chats
+        openChat("陈思远", shot: "2_chat_chen")
+        openChat("苏晴", shot: "3_chat_su")
     }
 }
-
-
-
-

@@ -4,7 +4,7 @@ sys.path.insert(0, "tools")
 import asc
 VID = "dc6f9f82-bda3-43f7-8729-1f19599d8d72"
 TYPES = {"iphone": sys.argv[1] if len(sys.argv) > 1 else "APP_IPHONE_67", "ipad": sys.argv[2] if len(sys.argv) > 2 else "APP_IPAD_PRO_3GEN_129"}
-ORDER = ["1_chats", "2_group_chat", "3_direct_chat", "4_settings", "5_login"]
+ORDER = ["1_chats", "2_chat_chen", "3_chat_su", "4_settings", "5_login"]
 
 def put_chunks(ops, data):
     for op in ops:
@@ -33,3 +33,4 @@ for loc in locs:
             put_chunks(r["attributes"]["uploadOperations"], data)
             asc.api(f"/v1/appScreenshots/{r['id']}", "PATCH", {"data": {"type": "appScreenshots", "id": r["id"], "attributes": {"uploaded": True, "sourceFileChecksum": hashlib.md5(data).hexdigest()}}})
             print("  uploaded", dev, os.path.basename(f))
+
