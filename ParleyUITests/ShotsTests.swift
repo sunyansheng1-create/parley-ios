@@ -74,7 +74,7 @@ final class ShotsTests: XCTestCase {
         // 3. Group chat
         group.tap()
         sleep(4)
-        sleep(16)  // no element queries here: the chat screen can be too busy to answer them
+        // Stay short in a chat screen: after a few seconds it stops answering element queries.
         shot("2_group_chat")
         back()
 
@@ -83,7 +83,7 @@ final class ShotsTests: XCTestCase {
         if dm.waitForExistence(timeout: 10) {
             dm.tap()
             sleep(4)
-            sleep(16)  // no element queries here: the chat screen can be too busy to answer them
+            // Stay short in a chat screen: after a few seconds it stops answering element queries.
             shot("3_direct_chat")
             back()
         }
@@ -97,6 +97,7 @@ final class ShotsTests: XCTestCase {
         }
     }
 }
+
 
 
 
